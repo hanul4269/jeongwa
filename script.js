@@ -47,6 +47,8 @@ let customSongs = [...legacyCustomSongs];
 let editedSongsById = { ...legacyEditedSongsById };
 let songs = mergeSongs();
 let authUser = null;
+let authUserGeneration = 0;
+let songReactionsLoadGeneration = 0;
 let editorEmails = [];
 const ownerEmail = OWNER_EMAIL;
 let upEvents = [...legacyUpEvents];
@@ -1140,6 +1142,10 @@ async function signInWithGoogle() {
 }
 
 async function logout() {
+  ++authUserGeneration;
+  ++songReactionsLoadGeneration;
+  songReactionsReady = null;
+  pendingReactionSongs.clear();
   await authDb.auth.signOut();
   authUser = null;
   editorEmails = [];
@@ -1157,6 +1163,8 @@ async function logout() {
 }
 
 async function refreshEditorEmails() {
+  const generation = authUserGeneration;
+  const userId = authUser?.id || null;
   if (!isSignedIn()) {
     editorEmails = [];
     return;
@@ -1167,6 +1175,7 @@ async function refreshEditorEmails() {
     .select("email")
     .order("email", { ascending: true });
 
+  if (generation !== authUserGeneration || userId !== (authUser?.id || null)) return;
   if (error) {
     console.warn("편집자 목록을 불러오지 못했습니다.", error.message);
     editorEmails = [];
@@ -1177,27 +1186,34 @@ async function refreshEditorEmails() {
 }
 
 async function refreshSongReactions() {
+  const generation = authUserGeneration;
+  const requestId = ++songReactionsLoadGeneration;
+  const userId = authUser?.id || null;
+  const current = () => generation === authUserGeneration
+    && requestId === songReactionsLoadGeneration && userId === (authUser?.id || null);
   likeCountsBySong.clear();
   myReactionsBySong.clear();
+  songReactionsReady = null;
 
   const { data: counts, error: countsError } = await authDb.rpc("jeongwa_song_like_counts");
+  if (!current()) return false;
   if (countsError) {
     songReactionsReady = false;
     return false;
   }
 
-  songReactionsReady = true;
   (counts || []).forEach((row) => {
     likeCountsBySong.set(String(row.song_id), Number(row.like_count) || 0);
   });
 
-  if (!isSignedIn()) return true;
+  if (!userId) { songReactionsReady = true; return true; }
 
   const { data: mine, error: mineError } = await authDb
     .from("song_reactions")
     .select("song_id, liked, favorited")
-    .eq("user_id", authUser.id);
+    .eq("user_id", userId);
 
+  if (!current()) return false;
   if (mineError) {
     songReactionsReady = false;
     return false;
@@ -1209,6 +1225,7 @@ async function refreshSongReactions() {
       favorited: Boolean(row.favorited),
     });
   });
+  songReactionsReady = true;
   return true;
 }
 
@@ -1220,12 +1237,16 @@ async function toggleSongReaction(songId, type) {
   }
 
   if (songReactionsReady !== true) {
-    showNotice("먼저 Supabase 반응 기능 SQL을 실행해주세요.");
+    showNotice(songReactionsReady === null
+      ? "좋아요와 즐겨찾기 정보를 확인하고 있어요. 잠시 후 다시 시도해주세요."
+      : "좋아요와 즐겨찾기를 불러오지 못했습니다. 새로고침 후 다시 시도해주세요.");
     return;
   }
 
   const id = String(songId);
   if (pendingReactionSongs.has(id)) return;
+  const generation = authUserGeneration;
+  const userId = authUser.id;
   const before = { ...reactionState(id) };
   const after = {
     liked: type === "like" ? !before.liked : before.liked,
@@ -1241,24 +1262,35 @@ async function toggleSongReaction(songId, type) {
   render();
 
   let error = null;
-  if (!after.liked && !after.favorited) {
-    ({ error } = await authDb
-      .from("song_reactions")
-      .delete()
-      .eq("user_id", authUser.id)
-      .eq("song_id", id));
-  } else {
-    ({ error } = await authDb
-      .from("song_reactions")
-      .upsert({
-        user_id: authUser.id,
-        song_id: id,
-        liked: after.liked,
-        favorited: after.favorited,
-        updated_at: new Date().toISOString(),
-      }, { onConflict: "user_id,song_id" }));
+  try {
+    if (!after.liked && !after.favorited) {
+      const result = await authDb
+        .from("song_reactions")
+        .delete()
+        .eq("user_id", userId)
+        .eq("song_id", id)
+        .select("user_id, song_id")
+        .maybeSingle();
+      error = result.error;
+      if (!error && (!result.data || result.data.user_id !== userId || String(result.data.song_id) !== id)) {
+        error = new Error("저장 결과를 확인하지 못했습니다. 새로고침 후 다시 확인해주세요.");
+      }
+    } else {
+      ({ error } = await authDb
+        .from("song_reactions")
+        .upsert({
+          user_id: userId,
+          song_id: id,
+          liked: after.liked,
+          favorited: after.favorited,
+          updated_at: new Date().toISOString(),
+        }, { onConflict: "user_id,song_id" }));
+    }
+  } catch (failure) {
+    error = failure;
   }
 
+  if (generation !== authUserGeneration || userId !== authUser?.id) return;
   pendingReactionSongs.delete(id);
   if (error) {
     myReactionsBySong.set(id, before);
@@ -1271,6 +1303,15 @@ async function toggleSongReaction(songId, type) {
 }
 
 async function applyAuthSession(session) {
+  if ((session?.user?.id || null) !== (authUser?.id || null)) {
+    ++authUserGeneration;
+    ++songReactionsLoadGeneration;
+    pendingReactionSongs.clear();
+    myReactionsBySong.clear();
+    songReactionsReady = null;
+    editorEmails = [];
+  }
+  const generation = authUserGeneration;
   authUser = session?.user
     ? {
         id: session.user.id,
@@ -1281,12 +1322,15 @@ async function applyAuthSession(session) {
     : null;
 
   await refreshEditorEmails();
+  if (generation !== authUserGeneration) return;
   if (canEdit()) {
     await migrateLegacyData();
+    if (generation !== authUserGeneration) return;
     await Promise.all([refreshSharedSongData(), refreshSharedUpEvents(), refreshSongReactions()]);
   } else {
     await Promise.all([refreshSharedSongData(), refreshSharedUpEvents(), refreshSongReactions()]);
   }
+  if (generation !== authUserGeneration) return;
   updateAuthUi();
   render();
 }
@@ -1465,14 +1509,20 @@ async function removeEditorEmail(email) {
 
   if (!window.confirm(`'${normalized}' 편집자 권한을 삭제할까요?`)) return false;
 
-  const { error } = await authDb
+  const { data, error } = await authDb
     .from("editors")
     .delete()
-    .eq("email", normalized);
+    .eq("email", normalized)
+    .select("email")
+    .maybeSingle();
 
   if (error) {
     $("#editor-status").textContent = `삭제하지 못했습니다: ${error.message}`;
     return;
+  }
+  if (!data || normalizeEmail(data.email) !== normalized) {
+    $("#editor-status").textContent = "삭제 결과를 확인하지 못했습니다. 권한과 현재 목록을 다시 확인해주세요.";
+    return false;
   }
 
   editorEmails = editorEmails.filter((editorEmail) => editorEmail !== normalized);
@@ -1678,13 +1728,19 @@ async function deleteUpEvent(eventId) {
   if (!event) return false;
   if (!window.confirm(`'${event.title}' UP 이벤트를 삭제할까요?`)) return false;
 
-  const { error } = await authDb
+  const { data, error } = await authDb
     .from("up_events")
     .delete()
-    .eq("id", String(eventId));
+    .eq("id", String(eventId))
+    .select("id")
+    .maybeSingle();
 
   if (error) {
     $("#up-event-status").textContent = `삭제하지 못했습니다: ${error.message}`;
+    return false;
+  }
+  if (!data || String(data.id) !== String(eventId)) {
+    $("#up-event-status").textContent = "삭제 결과를 확인하지 못했습니다. 권한과 현재 목록을 다시 확인해주세요.";
     return false;
   }
 
@@ -2157,13 +2213,19 @@ async function updateSong(songId, updates) {
 }
 
 async function resetEditedSong(songId) {
-  const { error } = await authDb
+  const { data, error } = await authDb
     .from("song_changes")
     .delete()
-    .eq("id", songChangeId(songId));
+    .eq("id", songChangeId(songId))
+    .select("id")
+    .maybeSingle();
 
   if (error) {
     $("#edit-status").textContent = `원래대로 되돌리지 못했습니다: ${error.message}`;
+    return false;
+  }
+  if (!data || String(data.id) !== songChangeId(songId)) {
+    $("#edit-status").textContent = "원래대로 되돌린 결과를 확인하지 못했습니다. 권한과 현재 곡을 다시 확인해주세요.";
     return false;
   }
 
@@ -2184,14 +2246,20 @@ async function deleteCustomSong(songId) {
   const song = findSongById(songId);
   if (!song?.custom) return false;
 
-  const { error } = await authDb
+  const { data, error } = await authDb
     .from("song_changes")
     .delete()
     .eq("id", song.id)
-    .eq("record_type", "custom");
+    .eq("record_type", "custom")
+    .select("id")
+    .maybeSingle();
 
   if (error) {
     $("#edit-status").textContent = `삭제하지 못했습니다: ${error.message}`;
+    return false;
+  }
+  if (!data || String(data.id) !== String(song.id)) {
+    $("#edit-status").textContent = "삭제 결과를 확인하지 못했습니다. 권한과 현재 곡을 다시 확인해주세요.";
     return false;
   }
 
@@ -2289,6 +2357,28 @@ function bulkColumnKey(value) {
   return aliases[key] || "";
 }
 
+function positionalBulkValues(cols) {
+  const legacy = ["title", "artist", "instUrl", "jeongwaClipUrl", "skillLevel", "memo"];
+  const cover = ["title", "artist", "coverUrl", "instUrl", "jeongwaClipUrl", "skillLevel", "memo"];
+  const modern = ["title", "artist", "coverUrl", "instUrl", "jeongwaClipUrl", "lyricsUrl", "skillLevel", "tags", "memo"];
+  const layouts = cols.length <= 6 ? [legacy.slice(0, cols.length)]
+    : cols.length === 7 ? [[...legacy.slice(0, -1), "tags", "memo"], cover]
+    : cols.length === 8 ? [[...cover.slice(0, -1), "tags", "memo"], modern.filter(key => key !== "tags")]
+    : cols.length === 9 ? [modern] : [];
+  const candidates = new Map();
+  for (const layout of layouts) {
+    const values = { title: "", artist: "", coverUrl: "", instUrl: "", jeongwaClipUrl: "", lyricsUrl: "", skillLevel: "", tags: "", memo: "" };
+    layout.forEach((key, index) => { values[key] = cols[index] || ""; });
+    if (["coverUrl", "instUrl", "jeongwaClipUrl", "lyricsUrl"].some(key => values[key] && !normalizeUrl(values[key]))) continue;
+    if (values.skillLevel && !/^[0-5]$/.test(values.skillLevel)) continue;
+    candidates.set(JSON.stringify(values), values);
+  }
+  if (candidates.size !== 1) {
+    throw new Error("곡 목록의 열을 구분하지 못했습니다. 안내된 순서대로 입력하거나 첫 줄에 열 제목을 함께 붙여넣어 주세요.");
+  }
+  return [...candidates.values()][0];
+}
+
 function songFromBulkLine(line, fallbackCategory, headerKeys = null) {
   const cols = splitBulkLine(line).map(clean);
   if (cols.length < 2 || isBulkHeader(cols)) return null;
@@ -2311,22 +2401,9 @@ function songFromBulkLine(line, fallbackCategory, headerKeys = null) {
 
   const hasCategory = categories.includes(cols[0]);
   const offset = hasCategory ? 1 : 0;
-  const hasCoverColumn = cols.length - offset >= 7;
-  const mediaOffset = hasCoverColumn ? 1 : 0;
-  const tagIndex = offset + 5 + mediaOffset;
-  const hasTagsColumn = headerHasTags ?? cols.length > tagIndex + 1;
-
   return {
     category: hasCategory ? cols[0] : fallbackCategory,
-    title: cols[offset],
-    artist: cols[offset + 1],
-    coverUrl: hasCoverColumn ? cols[offset + 2] : "",
-    instUrl: cols[offset + 2 + mediaOffset],
-    jeongwaClipUrl: cols[offset + 3 + mediaOffset],
-    lyricsUrl: "",
-    skillLevel: cols[offset + 4 + mediaOffset],
-    tags: hasTagsColumn ? cols[tagIndex] : "",
-    memo: cols.slice(tagIndex + (hasTagsColumn ? 1 : 0)).join(" "),
+    ...positionalBulkValues(cols.slice(offset)),
   };
 }
 
@@ -2793,9 +2870,9 @@ function bindEvents() {
 
   $("#add-many-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    const rows = parseBulkSongs($("#many-rows").value, $("#many-category").value);
     $("#many-status").textContent = "저장 중입니다.";
     try {
+      const rows = parseBulkSongs($("#many-rows").value, $("#many-category").value);
       const count = await addCustomSongs(rows);
       $("#many-status").textContent = `${count.toLocaleString("ko-KR")}곡 추가됨`;
       if (count) {
