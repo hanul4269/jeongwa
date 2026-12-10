@@ -22,10 +22,11 @@ function reactionHarness() {
   const context = vm.createContext({
     authUser: fakeUser("test-a"), authUserGeneration: 0, songReactionsLoadGeneration: 0,
     likeCountsBySong: new Map(), myReactionsBySong: new Map(), pendingReactionSongs: new Set(), songReactionsReady: true,
-    authDb: { rpc: async () => ({ data: [], error: null }), from: table => { assert.equal(table, "song_reactions"); return query; } },
+    authDb: { rpc: async () => ({ data: {}, error: null }), from: table => { assert.equal(table, "song_reactions"); return query; } },
+    baseSongs: [{ id: 1 }, { id: 2 }],
     render() {}, openLoginModal() {}, showNotice: text => messages.push(text),
   });
-  vm.runInContext(["isSignedIn", "reactionState", "refreshSongReactions", "toggleSongReaction"].map(section).join("\n"), context);
+  vm.runInContext(["isSignedIn", "reactionState", "fetchLikeCounts", "reactionSaveErrorMessage", "refreshSongReactions", "toggleSongReaction"].map(section).join("\n"), context);
   const changeUser = user => {
     context.authUser = user; ++context.authUserGeneration; ++context.songReactionsLoadGeneration;
     context.myReactionsBySong.clear(); context.pendingReactionSongs.clear();
@@ -71,7 +72,7 @@ test("an account change blocks reaction writes while the editor lookup is still 
   Object.assign(h.context, {
     refreshEditorEmails: () => editors.promise, canEdit: () => false,
     refreshSharedSongData: async () => true, refreshSharedUpEvents: async () => true,
-    updateAuthUi() {},
+    updateAuthUi() {}, closeEditingUi() {},
   });
   vm.runInContext(["clean", "normalizeEmail", "applyAuthSession"].map(section).join("\n"), h.context);
   const applying = h.context.applyAuthSession({ user: fakeUser("test-b") });
@@ -93,8 +94,8 @@ test("logout blocks reaction writes immediately while SDK sign-out is pending", 
   const h = reactionHarness(), signout = deferred();
   h.context.authDb.auth = { signOut: () => signout.promise };
   h.context.state = { favoritesOnly: true };
-  for (const name of ["setAuthMenu", "setFabMenu", "closeAddOneModal", "closeAddManyModal", "closeEditSongModal", "closeAdminModal", "updateAuthUi"]) h.context[name] = () => {};
-  vm.runInContext(section("logout"), h.context);
+  for (const name of ["setAuthMenu", "setFabMenu", "closeEditingUi", "updateAuthUi"]) h.context[name] = () => {};
+  vm.runInContext(["signOutSafely", "logout"].map(section).join("\n"), h.context);
   const signingOut = h.context.logout();
   assert.equal(h.context.songReactionsReady, null);
   await h.context.toggleSongReaction("[테스트용]-song", "favorite");
@@ -267,4 +268,205 @@ test("bulk parse errors are shown in the form without attempting a database writ
   assert.equal(writes, 0);
   assert.equal(input.value, "[테스트용] 입력");
   assert.match(status.textContent, /추가하지 못했습니다.*열 확인 필요/);
+});
+
+function signOutHarness(signOut) {
+  const stored = new Map([
+    ["sb-test-auth-token", "[테스트용] 세션"],
+    ["sb-test-auth-token-code-verifier", "[테스트용] 확인값"],
+    ["sb-test-auth-token-user", "[테스트용] 사용자"],
+    ["jeongwa-songbook-view-mode", "album"],
+  ]);
+  const warnings = [];
+  const context = vm.createContext({
+    authDb: { auth: { storageKey: "sb-test-auth-token", signOut } },
+    window: { localStorage: { removeItem: key => stored.delete(key) } },
+    console: { warn: (...args) => warnings.push(args.join(" ")) },
+  });
+  vm.runInContext(["clearStoredAuthSession", "signOutSafely"].map(section).join("\n"), context);
+  return { context, stored, warnings };
+}
+
+test("a failed sign-out still removes this browser's stored login", async () => {
+  const h = signOutHarness(async () => ({ error: { message: "[테스트용] 연결 끊김" } }));
+  assert.equal(await h.context.signOutSafely(), false);
+  assert.deepEqual([...h.stored.keys()], ["jeongwa-songbook-view-mode"]);
+  assert.match(h.warnings[0], /로그인 정보를 직접 지웁니다/);
+});
+
+test("a thrown sign-out still removes this browser's stored login", async () => {
+  const h = signOutHarness(async () => { throw new Error("[테스트용] 잠금 시간 초과"); });
+  assert.equal(await h.context.signOutSafely(), false);
+  assert.deepEqual([...h.stored.keys()], ["jeongwa-songbook-view-mode"]);
+});
+
+test("a successful sign-out leaves storage to the SDK and raises no warning", async () => {
+  const h = signOutHarness(async () => ({ error: null }));
+  assert.equal(await h.context.signOutSafely(), true);
+  assert.equal(h.stored.size, 4);
+  assert.equal(h.warnings.length, 0);
+});
+
+test("logout tells the user when other devices could not be signed out", async () => {
+  const h = reactionHarness();
+  h.context.authDb.auth = { signOut: async () => ({ error: { message: "[테스트용] 연결 끊김" } }) };
+  h.context.state = { favoritesOnly: true };
+  h.context.signOutSafely = async () => false;
+  let closed = 0;
+  h.context.closeEditingUi = () => { closed += 1; };
+  for (const name of ["setAuthMenu", "setFabMenu", "updateAuthUi"]) h.context[name] = () => {};
+  vm.runInContext(section("logout"), h.context);
+  await h.context.logout();
+  assert.equal(closed, 1);
+  assert.equal(h.context.authUser, null);
+  assert.match(h.messages.at(-1), /다른 기기의 로그아웃은 확인하지 못했어요/);
+});
+
+test("closing editing screens also empties the previous account's editor list", () => {
+  const list = { children: ["[테스트용] a", "[테스트용] b"], replaceChildren() { this.children = []; } };
+  const status = { textContent: "[테스트용] 추가되었습니다." };
+  const closed = [];
+  const context = vm.createContext({
+    $: selector => ({ "#editor-list": list, "#editor-status": status })[selector] || null,
+  });
+  for (const name of ["closeAddOneModal", "closeAddManyModal", "closeEditSongModal", "closeAdminModal", "closeCoverFillModal"]) context[name] = () => closed.push(name);
+  vm.runInContext(section("closeEditingUi"), context);
+  context.closeEditingUi();
+  assert.equal(closed.length, 5);
+  assert.deepEqual(list.children, []);
+  assert.equal(status.textContent, "");
+});
+
+test("an account change closes editing screens before any lookup finishes", async () => {
+  const h = reactionHarness(), editors = deferred();
+  let closed = 0;
+  Object.assign(h.context, {
+    refreshEditorEmails: () => editors.promise, canEdit: () => false,
+    refreshSharedSongData: async () => true, refreshSharedUpEvents: async () => true,
+    updateAuthUi() {}, closeEditingUi() { closed += 1; },
+  });
+  vm.runInContext(["clean", "normalizeEmail", "applyAuthSession"].map(section).join("\n"), h.context);
+  const applying = h.context.applyAuthSession({ user: fakeUser("test-b") });
+  assert.equal(closed, 1);
+  editors.resolve();
+  await h.started.promise;
+  h.response.resolve({ data: [], error: null });
+  await applying;
+  const refreshing = h.context.applyAuthSession({ user: fakeUser("test-b") });
+  assert.equal(closed, 1, "same-account token refresh keeps open editing screens");
+  await refreshing;
+});
+
+function coverFillHarness() {
+  const search = deferred(), searched = deferred(), saved = [];
+  const elements = new Map(["#cover-fill-progress", "#cover-fill-status", "#start-cover-fill", "#stop-cover-fill", "#cover-fill-scope"].map(id => [id, { value: 0, max: 0, textContent: "", disabled: false }]));
+  const context = vm.createContext({
+    $: selector => elements.get(selector),
+    authUser: fakeUser("test-a"), authUserGeneration: 0, coverFillRunning: false, coverFillCancelled: false, songCoverColumnReady: true,
+    coverFillCandidates: () => [{ id: "[테스트용]-1", title: "[테스트용] 곡", artist: "[테스트용] 가수" }],
+    itunesSearch: () => { searched.resolve(); return search.promise; },
+    bestCoverMatch: (_song, results) => results[0] || null,
+    itunesArtwork: url => url,
+    persistSongCover: async (song, coverUrl) => { saved.push([song.id, coverUrl]); },
+    canEdit: () => true, refreshSongs() {}, render() {}, wait: async () => {},
+    console: { warn() {} },
+  });
+  vm.runInContext(section("startCoverFill"), context);
+  return { context, search, searched, saved, status: elements.get("#cover-fill-status") };
+}
+
+test("cover auto-fill stops saving once the account that started it signs out", async () => {
+  const h = coverFillHarness(), running = h.context.startCoverFill();
+  await h.searched.promise;
+  h.context.authUser = null; ++h.context.authUserGeneration;
+  h.search.resolve([{ artworkUrl100: "https://example.invalid/[테스트용].jpg" }]);
+  await running;
+  assert.deepEqual(h.saved, []);
+  assert.match(h.status.textContent, /^중지됨/);
+  assert.equal(h.context.coverFillRunning, false);
+});
+
+test("cover auto-fill stops saving when another account takes over", async () => {
+  const h = coverFillHarness(), running = h.context.startCoverFill();
+  await h.searched.promise;
+  h.context.authUser = fakeUser("test-b"); ++h.context.authUserGeneration;
+  h.search.resolve([{ artworkUrl100: "https://example.invalid/[테스트용].jpg" }]);
+  await running;
+  assert.deepEqual(h.saved, []);
+});
+
+test("cover auto-fill still saves for the same signed-in editor", async () => {
+  const h = coverFillHarness(), running = h.context.startCoverFill();
+  await h.searched.promise;
+  h.search.resolve([{ artworkUrl100: "https://example.invalid/[테스트용].jpg" }]);
+  await running;
+  assert.deepEqual(h.saved, [["[테스트용]-1", "https://example.invalid/[테스트용].jpg"]]);
+  assert.match(h.status.textContent, /^완료/);
+});
+
+test("Apple cover search reads JSON without injecting a script or sending cookies", async () => {
+  const requests = [];
+  const context = vm.createContext({
+    URLSearchParams, AbortController,
+    window: { setTimeout: () => 1, clearTimeout() {} },
+    fetch: async (url, options) => { requests.push({ url, options }); return { ok: true, json: async () => ({ results: [{ trackName: "[테스트용]" }] }) }; },
+    itunesCountryFor: () => "JP",
+  });
+  vm.runInContext(section("itunesSearch"), context);
+  const results = await context.itunesSearch({ title: "[테스트용] 곡", artist: "[테스트용] 가수", category: "J-POP" });
+  assert.equal(results.length, 1);
+  assert.equal(requests.length, 1);
+  assert.match(requests[0].url, /^https:\/\/itunes\.apple\.com\/search\?/);
+  assert.doesNotMatch(requests[0].url, /callback=/);
+  assert.equal(requests[0].options.credentials, "omit");
+  assert.doesNotMatch(source, /createElement\("script"\)/);
+});
+
+function likeCountHarness(rpcImpl) {
+  const calls = [];
+  const context = vm.createContext({
+    baseSongs: [{ id: 1 }, { id: 2 }, { id: 385 }],
+    authDb: { rpc: async (name, params) => { calls.push({ name, params }); return rpcImpl(name, params); } },
+  });
+  vm.runInContext(section("fetchLikeCounts"), context);
+  return { context, calls };
+}
+const plain = value => JSON.parse(JSON.stringify(value));
+
+test("like counts use the bounded map with the base song list", async () => {
+  const h = likeCountHarness(() => ({ data: { "1": 3, "custom-1730000000000-0-abc123": 1 }, error: null }));
+  const { counts, error } = await h.context.fetchLikeCounts();
+  assert.equal(error, null);
+  assert.deepEqual(plain(counts), [["1", 3], ["custom-1730000000000-0-abc123", 1]]);
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls[0].name, "jeongwa_song_like_count_map");
+  assert.deepEqual([...h.calls[0].params.p_base_song_ids], ["1", "2", "385"]);
+});
+
+test("like counts fall back to the existing function until the new one is installed", async () => {
+  const h = likeCountHarness(name => name === "jeongwa_song_like_count_map"
+    ? { data: null, error: { code: "PGRST202", message: "[테스트용] 함수 없음" } }
+    : { data: [{ song_id: "2", like_count: 4 }], error: null });
+  const { counts, error } = await h.context.fetchLikeCounts();
+  assert.equal(error, null);
+  assert.deepEqual(plain(counts), [["2", 4]]);
+  assert.deepEqual(h.calls.map(call => call.name), ["jeongwa_song_like_count_map", "jeongwa_song_like_counts"]);
+});
+
+test("other like count errors are reported instead of silently falling back", async () => {
+  const h = likeCountHarness(() => ({ data: null, error: { code: "500", message: "[테스트용] 서버 오류" } }));
+  const { counts, error } = await h.context.fetchLikeCounts();
+  assert.deepEqual(plain(counts), []);
+  assert.equal(error.code, "500");
+  assert.equal(h.calls.length, 1);
+});
+
+test("a rejected song reaction shows a Korean explanation", async () => {
+  const h = reactionHarness();
+  const pending = h.context.toggleSongReaction("[테스트용]-song", "like");
+  await h.started.promise;
+  h.response.resolve({ error: { code: "23514", message: "new row violates check constraint" } });
+  await pending;
+  assert.match(h.messages.at(-1), /이 곡에는 좋아요·즐겨찾기를 저장할 수 없어요/);
+  assert.doesNotMatch(h.messages.at(-1), /violates/);
 });

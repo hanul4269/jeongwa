@@ -6,7 +6,7 @@ const viewModeStorageKey = "jeongwa-songbook-view-mode";
 const SUPABASE_URL = "https://ftdptxblxijbmgkbqnnh.supabase.co";
 const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_3_tpgX3yEvfGrGvFdhRUzA_qQuemlEh";
 const OWNER_EMAIL = "riosniper12@gmail.com";
-const SOOP_PROXY_URL = "https://clever-rhino-36.hanul4269.deno.net";
+const SOOP_PROXY_URL = "https://ftdptxblxijbmgkbqnnh.supabase.co/functions/v1/soop-proxy";
 const UP_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 const ALL_CATEGORY = "전체";
 const categories = ["K-POP", "J-POP", "POP/OST", "숙제곡"];
@@ -1141,12 +1141,50 @@ async function signInWithGoogle() {
   button.disabled = false;
 }
 
+// 편집 권한이 사라지거나 계정이 바뀌면 이전 계정으로 열어 둔 편집 화면과 편집자 목록을 남기지 않는다.
+function closeEditingUi() {
+  closeAddOneModal();
+  closeAddManyModal();
+  closeEditSongModal();
+  closeAdminModal();
+  closeCoverFillModal();
+  const editorList = $("#editor-list");
+  if (editorList) editorList.replaceChildren();
+  const editorStatus = $("#editor-status");
+  if (editorStatus) editorStatus.textContent = "";
+}
+
+function clearStoredAuthSession() {
+  const key = authDb.auth?.storageKey;
+  if (!key) return;
+  try {
+    [key, `${key}-code-verifier`, `${key}-user`].forEach((item) => window.localStorage.removeItem(item));
+  } catch {
+    /* 저장소를 쓸 수 없으면 이 브라우저에 남은 로그인 정보도 없다. */
+  }
+}
+
+// 로그아웃 요청이 실패해도 이 브라우저에는 로그인 정보가 남지 않게 한다.
+async function signOutSafely() {
+  let error = null;
+  try {
+    ({ error } = await authDb.auth.signOut());
+  } catch (failure) {
+    error = failure;
+  }
+  if (!error) return true;
+  console.warn("로그아웃 요청이 완전히 처리되지 않아 이 브라우저의 로그인 정보를 직접 지웁니다.", error?.message || error);
+  clearStoredAuthSession();
+  return false;
+}
+
 async function logout() {
   ++authUserGeneration;
   ++songReactionsLoadGeneration;
   songReactionsReady = null;
   pendingReactionSongs.clear();
-  await authDb.auth.signOut();
+  closeEditingUi();
+  const signedOutEverywhere = await signOutSafely();
   authUser = null;
   editorEmails = [];
   upEvents = [];
@@ -1154,12 +1192,11 @@ async function logout() {
   state.favoritesOnly = false;
   setAuthMenu(false);
   setFabMenu(false);
-  closeAddOneModal();
-  closeAddManyModal();
-  closeEditSongModal();
-  closeAdminModal();
   updateAuthUi();
   render();
+  if (!signedOutEverywhere) {
+    showNotice("이 브라우저에서는 로그아웃했어요. 연결 문제로 다른 기기의 로그아웃은 확인하지 못했어요.");
+  }
 }
 
 async function refreshEditorEmails() {
@@ -1185,6 +1222,26 @@ async function refreshEditorEmails() {
   editorEmails = uniqueEmails((data || []).map((row) => row.email));
 }
 
+// 실제 곡의 좋아요 수만 한 덩어리로 받는다. 새 집계 기능이 아직 DB에 없으면 기존 기능을 쓴다.
+async function fetchLikeCounts() {
+  const baseSongIds = baseSongs.map((song) => String(song.id));
+  const { data, error } = await authDb.rpc("jeongwa_song_like_count_map", { p_base_song_ids: baseSongIds });
+  if (!error) {
+    const counts = data && typeof data === "object" && !Array.isArray(data) ? Object.entries(data) : [];
+    return { counts, error: null };
+  }
+  if (error.code !== "PGRST202") return { counts: [], error };
+
+  const legacy = await authDb.rpc("jeongwa_song_like_counts");
+  if (legacy.error) return { counts: [], error: legacy.error };
+  return { counts: (legacy.data || []).map((row) => [row.song_id, row.like_count]), error: null };
+}
+
+function reactionSaveErrorMessage(error) {
+  if (error?.code === "23514") return "이 곡에는 좋아요·즐겨찾기를 저장할 수 없어요. 새로고침 후 다시 시도해주세요.";
+  return error?.message || "알 수 없는 오류가 발생했습니다.";
+}
+
 async function refreshSongReactions() {
   const generation = authUserGeneration;
   const requestId = ++songReactionsLoadGeneration;
@@ -1195,15 +1252,15 @@ async function refreshSongReactions() {
   myReactionsBySong.clear();
   songReactionsReady = null;
 
-  const { data: counts, error: countsError } = await authDb.rpc("jeongwa_song_like_counts");
+  const { counts, error: countsError } = await fetchLikeCounts();
   if (!current()) return false;
   if (countsError) {
     songReactionsReady = false;
     return false;
   }
 
-  (counts || []).forEach((row) => {
-    likeCountsBySong.set(String(row.song_id), Number(row.like_count) || 0);
+  counts.forEach(([songId, likeCount]) => {
+    likeCountsBySong.set(String(songId), Number(likeCount) || 0);
   });
 
   if (!userId) { songReactionsReady = true; return true; }
@@ -1295,7 +1352,7 @@ async function toggleSongReaction(songId, type) {
   if (error) {
     myReactionsBySong.set(id, before);
     likeCountsBySong.set(id, beforeCount);
-    showNotice(`저장하지 못했습니다: ${error.message}`);
+    showNotice(`저장하지 못했습니다: ${reactionSaveErrorMessage(error)}`);
   } else if (!after.liked && !after.favorited) {
     myReactionsBySong.delete(id);
   }
@@ -1310,6 +1367,7 @@ async function applyAuthSession(session) {
     myReactionsBySong.clear();
     songReactionsReady = null;
     editorEmails = [];
+    closeEditingUi();
   }
   const generation = authUserGeneration;
   authUser = session?.user
@@ -2473,37 +2531,32 @@ function itunesCountryFor(song) {
   return "KR";
 }
 
-function itunesSearch(song) {
-  return new Promise((resolve, reject) => {
-    const callbackName = `jeongwaItunes_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    const script = document.createElement("script");
-    const timer = window.setTimeout(() => finish(reject, new Error("검색 시간이 초과되었습니다.")), 12000);
-
-    function cleanup() {
-      window.clearTimeout(timer);
-      delete window[callbackName];
-      script.remove();
-    }
-
-    function finish(done, value) {
-      cleanup();
-      done(value);
-    }
-
-    window[callbackName] = (payload) => finish(resolve, Array.isArray(payload?.results) ? payload.results : []);
-    script.onerror = () => finish(reject, new Error("커버 검색 서버에 연결하지 못했습니다."));
-
-    const params = new URLSearchParams({
-      term: `${song.title} ${song.artist}`.trim(),
-      country: itunesCountryFor(song),
-      media: "music",
-      entity: "song",
-      limit: "12",
-      callback: callbackName,
-    });
-    script.src = `https://itunes.apple.com/search?${params.toString()}`;
-    document.head.append(script);
+// 검색 결과는 데이터(JSON)로만 받는다. 외부 서버의 스크립트를 이 사이트에서 실행하지 않는다.
+async function itunesSearch(song) {
+  const params = new URLSearchParams({
+    term: `${song.title} ${song.artist}`.trim(),
+    country: itunesCountryFor(song),
+    media: "music",
+    entity: "song",
+    limit: "12",
   });
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 12000);
+  let payload;
+  try {
+    const response = await fetch(`https://itunes.apple.com/search?${params.toString()}`, {
+      credentials: "omit",
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error(`커버 검색 서버 응답 오류 (${response.status})`);
+    payload = await response.json();
+  } catch (failure) {
+    if (failure?.name === "AbortError") throw new Error("검색 시간이 초과되었습니다.");
+    throw new Error("커버 검색 서버에 연결하지 못했습니다.");
+  } finally {
+    window.clearTimeout(timer);
+  }
+  return Array.isArray(payload?.results) ? payload.results : [];
 }
 
 function bestCoverMatch(song, results) {
@@ -2586,17 +2639,27 @@ async function startCoverFill() {
   progress.max = candidates.length;
   progress.value = 0;
 
+  // 시작한 계정이 로그아웃하거나 다른 계정으로 바뀌면 그 뒤로는 저장하지 않는다.
+  const generation = authUserGeneration;
+  const userId = authUser?.id || null;
+  const mayContinue = () => !coverFillCancelled
+    && generation === authUserGeneration
+    && userId === (authUser?.id || null)
+    && canEdit();
+
   let matched = 0;
   let skipped = 0;
   let failed = 0;
 
   for (let index = 0; index < candidates.length; index += 1) {
-    if (coverFillCancelled) break;
+    if (!mayContinue()) break;
     const song = candidates[index];
     status.textContent = `${index + 1}/${candidates.length} · ${song.artist || "아티스트 미등록"} - ${song.title}`;
 
     try {
-      const result = bestCoverMatch(song, await itunesSearch(song));
+      const results = await itunesSearch(song);
+      if (!mayContinue()) break;
+      const result = bestCoverMatch(song, results);
       const coverUrl = itunesArtwork(result?.artworkUrl100 || result?.artworkUrl60, 128);
       if (result && coverUrl) {
         await persistSongCover(song, coverUrl);
@@ -2610,7 +2673,7 @@ async function startCoverFill() {
     }
 
     progress.value = index + 1;
-    if (index < candidates.length - 1 && !coverFillCancelled) await wait(450);
+    if (index < candidates.length - 1 && mayContinue()) await wait(450);
   }
 
   refreshSongs();
@@ -2619,7 +2682,7 @@ async function startCoverFill() {
   $("#start-cover-fill").disabled = false;
   $("#stop-cover-fill").disabled = true;
   $("#cover-fill-scope").disabled = false;
-  const prefix = coverFillCancelled ? "중지됨" : "완료";
+  const prefix = mayContinue() ? "완료" : "중지됨";
   status.textContent = `${prefix} · 채움 ${matched}곡 · 일치 결과 없음 ${skipped}곡 · 오류 ${failed}곡`;
 }
 

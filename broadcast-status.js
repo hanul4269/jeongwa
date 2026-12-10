@@ -11,7 +11,7 @@
   "use strict";
   const CHANNEL_ID = "jeongwazzang";
   const CHANNEL_URL = `https://ch.sooplive.co.kr/${CHANNEL_ID}`;
-  const PROXY_URL = "https://clever-rhino-36.hanul4269.deno.net";
+  const PROXY_URL = "https://ftdptxblxijbmgkbqnnh.supabase.co/functions/v1/soop-proxy";
   const STATUS_URL = `${PROXY_URL}?url=${encodeURIComponent(`https://chapi.sooplive.co.kr/api/${CHANNEL_ID}/station`)}`;
   const REFRESH_MS = 60000;
   const MAX_AGE_MS = 120000;

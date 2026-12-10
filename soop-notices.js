@@ -17,7 +17,8 @@
   const CHANNEL_URL = `https://ch.sooplive.co.kr/${CHANNEL_ID}`;
   const BOARD_URL = `${CHANNEL_URL}/board/${BOARD_NO}`;
   const SOURCE_URL = `https://chapi.sooplive.co.kr/api/${CHANNEL_ID}/board/${BOARD_NO}?per_page=10&field=title&keyword=&type=all&order_by=reg_date&page=1`;
-  const NOTICES_URL = `https://clever-rhino-36.hanul4269.deno.net?url=${encodeURIComponent(SOURCE_URL)}`;
+  const PROXY_URL = "https://ftdptxblxijbmgkbqnnh.supabase.co/functions/v1/soop-proxy";
+  const NOTICES_URL = `${PROXY_URL}?url=${encodeURIComponent(SOURCE_URL)}`;
   const REFRESH_MS = 60000;
   const REQUEST_TIMEOUT_MS = 6000;
   const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);

@@ -87,8 +87,8 @@ test("game loads its guard before engine setup and reports input errors accessib
   assert.match(html, /id=in_names maxlength=50000 aria-describedby="roulette-input-status"/);
   assert.match(html, /addEventListener\("blur",\(\)=>\{if\(!validRouletteInput\(\)\)return/);
   assert.match(html, /n=Object\.create\(null\)/);
-  assert.match(fs.readFileSync(path.join(root, "index.html"), "utf8"), /data-src="games\.html\?v=security-20261022"/);
-  assert.match(fs.readFileSync(path.join(root, "games.html"), "utf8"), /data-src="marble-roulette\/index\.html\?v=security-20261022"/);
+  assert.match(fs.readFileSync(path.join(root, "index.html"), "utf8"), /data-src="games\.html\?v=security-20261210"/);
+  assert.match(fs.readFileSync(path.join(root, "games.html"), "utf8"), /data-src="marble-roulette\/index\.html\?v=security-20261210"/);
 });
 
 test("executable CDN imports require pinned versions, SHA-384 integrity and anonymous CORS", () => {
@@ -100,4 +100,105 @@ test("executable CDN imports require pinned versions, SHA-384 integrity and anon
     assert.match(tag, /integrity="sha384-[A-Za-z0-9+/]{64}"/);
     assert.match(tag, /crossorigin="anonymous"/);
   }
+});
+
+test("external stylesheets are pinned to a release and verified with SHA-384 integrity", () => {
+  const index = fs.readFileSync(path.join(root, "index.html"), "utf8");
+  const sheets = [...index.matchAll(/<link\b[^>]*href="(https:\/\/[^"]+)"[^>]*>/g)].filter(([tag]) => /rel="stylesheet"/.test(tag));
+  assert.equal(sheets.length, 1);
+  for (const [tag, url] of sheets) {
+    assert.match(url, /@v?\d+\.\d+\.\d+\//);
+    assert.match(tag, /integrity="sha384-[A-Za-z0-9+/]{64}"/);
+    assert.match(tag, /crossorigin="anonymous"/);
+  }
+});
+
+const pages = ["index.html", "games.html", "marble-roulette/index.html"];
+const readPage = page => fs.readFileSync(path.join(root, page), "utf8");
+const cspOf = page => {
+  const match = readPage(page).match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)">/);
+  assert(match, `${page}에 CSP가 없습니다.`);
+  return Object.fromEntries(match[1].split(";").map(part => part.trim().split(/\s+/)).map(([name, ...values]) => [name, values]));
+};
+
+test("every page declares a CSP before any script or stylesheet loads", () => {
+  for (const page of pages) {
+    const text = readPage(page);
+    const meta = text.indexOf('http-equiv="Content-Security-Policy"');
+    const firstResource = Math.min(...["<script", "<link rel=stylesheet", '<link rel="stylesheet"', "<link href="].map(tag => text.indexOf(tag)).filter(index => index >= 0));
+    assert(meta >= 0 && meta < firstResource, page);
+    const csp = cspOf(page);
+    assert.deepEqual(csp["object-src"], ["'none'"], page);
+    assert.deepEqual(csp["base-uri"], ["'self'"], page);
+    assert(csp["default-src"].includes("'self'"), page);
+    for (const unsafe of ["'unsafe-inline'", "'unsafe-eval'", "*", "https:", "http:"]) {
+      assert(!csp["script-src"].includes(unsafe), `${page} script-src: ${unsafe}`);
+    }
+    assert(!(csp["style-src"] || []).includes("'unsafe-inline'"), page);
+  }
+});
+
+test("pages keep no inline handlers or style attributes that the CSP would block", () => {
+  for (const page of pages) {
+    const text = readPage(page);
+    assert.doesNotMatch(text, /\son[a-z]+\s*=/i, page);
+    assert.doesNotMatch(text, /\sstyle\s*=/i, page);
+  }
+});
+
+test("index CSP allows exactly the pinned CDN scripts and fonts it loads", () => {
+  const index = readPage("index.html");
+  const csp = cspOf("index.html");
+  for (const [, url] of index.matchAll(/<script\b[^>]*src="(https:\/\/[^"]+)"/g)) {
+    assert(csp["script-src"].some(source => source.endsWith("/") && url.startsWith(source)), url);
+  }
+  for (const [, url] of index.matchAll(/<link\b[^>]*href="(https:\/\/[^"]+\.css)"/g)) {
+    assert(csp["style-src"].some(source => source.endsWith("/") && url.startsWith(source)), url);
+  }
+  const script = fs.readFileSync(path.join(root, "script.js"), "utf8");
+  const supabaseUrl = script.match(/const SUPABASE_URL = "([^"]+)"/)[1];
+  for (const origin of [supabaseUrl, "https://itunes.apple.com"]) {
+    assert(csp["connect-src"].includes(origin), origin);
+  }
+  // SOOP 프록시는 이 사이트 Supabase의 soop-proxy 함수 하나만 쓴다(옛 Deno 프록시는 2027년 4월 종료).
+  const proxyUrls = [
+    script.match(/const SOOP_PROXY_URL = "([^"]+)"/)[1],
+    fs.readFileSync(path.join(root, "broadcast-status.js"), "utf8").match(/const PROXY_URL = "([^"]+)"/)[1],
+    fs.readFileSync(path.join(root, "soop-notices.js"), "utf8").match(/const PROXY_URL = "([^"]+)"/)[1],
+  ];
+  assert.deepEqual(proxyUrls, Array(3).fill(`${supabaseUrl}/functions/v1/soop-proxy`));
+  assert(!csp["connect-src"].some(source => source.includes("deno.net")), "옛 Deno 프록시가 CSP에 남아 있습니다.");
+});
+
+test("roulette inline scripts match the hashes its CSP allows", () => {
+  const text = readPage("marble-roulette/index.html");
+  const allowed = cspOf("marble-roulette/index.html")["script-src"];
+  const inline = [...text.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)].filter(([, attrs]) => !/\bsrc=/.test(attrs));
+  assert.equal(inline.length, 3);
+  for (const [, , body] of inline) {
+    const hash = `'sha256-${require("node:crypto").createHash("sha256").update(body, "utf8").digest("base64")}'`;
+    assert(allowed.includes(hash), `핀볼 페이지의 인라인 스크립트가 바뀌었습니다. CSP 해시를 ${hash}로 갱신하세요.`);
+  }
+  assert.equal(allowed.filter(source => source.startsWith("'sha256-")).length, inline.length);
+});
+
+test("every song ID the site can create passes the database song ID rule", () => {
+  const sql = fs.readFileSync(path.join(root, "supabase-song-reactions-hardening.sql"), "utf8");
+  const rule = new RegExp(sql.match(/check \(song_id ~ '([^']+)'\)/)[1]);
+  const context = vm.createContext({ window: {} });
+  vm.runInContext(fs.readFileSync(path.join(root, "songs-data.js"), "utf8"), context);
+  const baseIds = context.window.JEONGWA_SONGS.map(song => String(song.id));
+  assert(baseIds.length > 300);
+  const script = fs.readFileSync(path.join(root, "script.js"), "utf8");
+  const templates = [...script.matchAll(/`(custom-\$\{[^`]+)`/g)].map(match => match[1]);
+  assert(templates.length >= 2, "곡 번호를 만드는 코드를 찾지 못했습니다.");
+  const generated = templates.map(template => template
+    .replace(/\$\{Date\.now\(\)\}|\$\{now\}/g, String(Date.now()))
+    .replace(/\$\{index\}/g, "12")
+    .replace(/\$\{Math\.random\(\)\.toString\(36\)\.slice\(2(?:, 8)?\)\}/g, Math.random().toString(36).slice(2)));
+  for (const id of [...baseIds, ...generated]) {
+    assert.doesNotMatch(id, /\$\{/, `확인하지 못한 곡 번호 형식: ${id}`);
+    assert.match(id, rule, `DB 규칙과 맞지 않는 곡 번호: ${id}`);
+  }
+  for (const bad of ["x".repeat(200), "1234567", "custom-<b>", ""]) assert.doesNotMatch(bad, rule);
 });

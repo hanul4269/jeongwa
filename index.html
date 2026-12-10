@@ -2,6 +2,7 @@
 <html lang="ko">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://unpkg.com/lucide@0.468.0/ https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.118.0/; style-src 'self' https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/; font-src 'self' https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/; img-src 'self' data: blob: http: https:; connect-src 'self' https://ftdptxblxijbmgkbqnnh.supabase.co https://itunes.apple.com; frame-src 'self'; media-src 'self'; worker-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#101319">
   <meta name="description" content="오늘의 정와, 여기서 만나요. 방송 상태를 확인하고 제목·아티스트·태그·초성으로 듣고 싶은 노래를 찾아보세요.">
@@ -37,7 +38,7 @@
   <link rel="icon" type="image/png" href="jeongwa-profile.png">
   <link rel="apple-touch-icon" href="jeongwa-profile.png">
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
-  <link href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard/dist/web/static/pretendard.css" rel="stylesheet">
+  <link href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.css" rel="stylesheet" integrity="sha384-SN6A48CJQjx946+DRb8wsoifC4a8ur9ZS6R+HCTgnBHOKCa6GLXAR3Qn8d1jztxg" crossorigin="anonymous">
   <link rel="stylesheet" href="styles.css?v=up-event-edit-20261022">
   <link rel="stylesheet" href="home.css?v=20261020-schedule">
   <link rel="stylesheet" href="calendar.css?v=20261020-details">
@@ -300,7 +301,7 @@
 
 
     <section id="game-section" aria-label="GAME" hidden>
-      <iframe id="game-frame" title="정와 사다리게임과 핀볼" data-src="games.html?v=security-20261022" allow="fullscreen" allowfullscreen></iframe>
+      <iframe id="game-frame" title="정와 사다리게임과 핀볼" data-src="games.html?v=security-20261210" allow="fullscreen" allowfullscreen></iframe>
     </section>
     <section class="intro" id="song-request-guide" tabindex="-1" hidden>
       <div class="intro-copy">
@@ -795,13 +796,13 @@
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.118.0/dist/umd/supabase.min.js" integrity="sha384-UagCvVPT5XXA0Hx+nJYUAGBFseHT9zBgpJMSebsAxl9lciTwbT+39j5VfRjdP5Tp" crossorigin="anonymous"></script>
   <script src="songs-data.js"></script>
   <script src="songbook-session.js?v=20261019-calendar"></script>
-  <script src="script.js?v=security-20261025"></script>
+  <script src="script.js?v=proxy-20261211"></script>
   <script src="game-navigation.js?v=20261019-calendar"></script>
   <script src="calendar-model.js?v=20261019-editing"></script>
   <script src="calendar-store.js?v=20261020-home"></script>
   <script src="calendar.js?v=20261020-home"></script>
   <script src="home-schedule.js?v=20261020-home"></script>
-  <script src="broadcast-status.js?v=20261012-banner"></script>
-  <script src="soop-notices.js?v=20261012-banner"></script>
+  <script src="broadcast-status.js?v=proxy-20261211"></script>
+  <script src="soop-notices.js?v=proxy-20261211"></script>
 </body>
 </html>
