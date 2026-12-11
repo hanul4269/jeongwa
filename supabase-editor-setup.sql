@@ -7,6 +7,9 @@ create table if not exists public.editors (
 
 alter table public.editors enable row level security;
 
+-- 소유자 이메일은 공개 저장소와 사이트 코드에 적지 않는다.
+-- 이 함수를 다시 만들 때만 아래 '소유자-이메일@example.invalid'를 실제 소유자 Gmail 주소(소문자)로 바꿔 실행한다.
+-- 바꾸지 않고 실행하면 소유자 권한이 사라지니 주의한다. 지금 DB에는 실제 주소로 이미 만들어져 있다.
 create or replace function public.jeongwa_is_owner()
 returns boolean
 language sql
@@ -14,7 +17,7 @@ stable
 security definer
 set search_path = ''
 as $$
-  select lower(coalesce(auth.jwt() ->> 'email', '')) = 'riosniper12@gmail.com';
+  select lower(coalesce(auth.jwt() ->> 'email', '')) = '소유자-이메일@example.invalid';
 $$;
 
 create or replace function public.jeongwa_is_editor()

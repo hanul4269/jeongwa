@@ -132,7 +132,7 @@ function deletionHarness(result) {
     URL, Map, console, authDb: { from: () => query },
     customSongs: [{ id: "[테스트용]-song", custom: true }], editedSongsById: { "[테스트용]-song": { title: "[테스트용] 수정" } },
     upEvents: [{ id: "[테스트용]-event", title: "[테스트용] 이벤트" }], editorEmails: ["test-editor@example.invalid"],
-    ownerEmail: "test-owner@example.invalid", upEventSaving: false, upRankingCache: new Map(), upRankingGeneration: 0,
+    ownerSignedIn: true, authUser: { id: "test-owner", email: "test-owner@example.invalid" }, upEventSaving: false, upRankingCache: new Map(), upRankingGeneration: 0,
     state: { category: "전체" }, ALL_CATEGORY: "전체", window: { confirm: () => true },
     $: key => { if (!nodes.has(key)) nodes.set(key, { value: "", textContent: "" }); return nodes.get(key); },
     findSongById: () => ({ id: "[테스트용]-song", custom: true }),
@@ -433,4 +433,57 @@ test("J-POP and POP cover search stays in its own store", async () => {
   const h = coverMatchHarness({ JP: [], US: usStoreResults, lookup: krLookupResults });
   assert.equal(await h.context.findCoverMatch({ title: "숨", artist: "가수", category: "J-POP" }), null);
   assert.equal(h.requests.length, 1);
+});
+
+test("the site code does not carry the owner's email address", () => {
+  assert.doesNotMatch(source, /@gmail\.com/i);
+  assert.doesNotMatch(source, /OWNER_EMAIL|ownerEmail/);
+  assert.match(section("canManageEditors"), /ownerSignedIn/);
+});
+
+function ownerCheckHarness({ owner, editors = [] }) {
+  const context = vm.createContext({
+    console: { warn() {} }, Promise, window: {},
+    authUser: fakeUser("test-a"), authUserGeneration: 0, editorEmails: [], ownerSignedIn: false,
+    authDb: {
+      from: () => ({ select() { return this; }, order: async () => ({ data: editors.map(email => ({ email })), error: null }) }),
+      rpc: name => {
+        assert.equal(name, "jeongwa_is_owner");
+        if (owner instanceof Error) throw owner;
+        return Promise.resolve(owner);
+      },
+    },
+  });
+  vm.runInContext(["clean", "normalizeEmail", "isValidEmail", "uniqueEmails", "isSignedIn", "canEdit", "canManageEditors", "refreshEditorEmails"].map(section).join("\n"), context);
+  return context;
+}
+
+test("only the server's owner answer gives owner rights", async () => {
+  const owner = ownerCheckHarness({ owner: { data: true, error: null } });
+  await owner.refreshEditorEmails();
+  assert.equal(owner.ownerSignedIn, true);
+  assert.equal(owner.canEdit(), true, "the owner can edit without being on the editor list");
+  assert.equal(owner.canManageEditors(), true);
+
+  for (const answer of [{ data: false, error: null }, { data: null, error: { message: "[테스트용] 실패" } }, new Error("[테스트용] 연결 끊김")]) {
+    const h = ownerCheckHarness({ owner: answer });
+    await h.refreshEditorEmails();
+    assert.equal(h.ownerSignedIn, false);
+    assert.equal(h.canEdit(), false);
+    assert.equal(h.canManageEditors(), false);
+  }
+
+  const editor = ownerCheckHarness({ owner: { data: false, error: null }, editors: ["test-a@example.invalid"] });
+  await editor.refreshEditorEmails();
+  assert.equal(editor.canEdit(), true, "a listed editor can still edit");
+  assert.equal(editor.canManageEditors(), false, "a listed editor cannot manage editors");
+});
+
+test("an owner answer for a previous account is ignored", async () => {
+  const h = ownerCheckHarness({ owner: { data: true, error: null } });
+  const checking = h.refreshEditorEmails();
+  h.authUserGeneration += 1;
+  h.authUser = fakeUser("test-b");
+  await checking;
+  assert.equal(h.ownerSignedIn, false);
 });

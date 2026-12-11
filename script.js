@@ -7,7 +7,6 @@ const viewModeStorageKey = "jeongwa-songbook-view-mode";
 const reactionsStorageKey = "jeongwa-songbook-reactions";
 const SUPABASE_URL = "https://ftdptxblxijbmgkbqnnh.supabase.co";
 const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_3_tpgX3yEvfGrGvFdhRUzA_qQuemlEh";
-const OWNER_EMAIL = "riosniper12@gmail.com";
 const SOOP_PROXY_URL = "https://ftdptxblxijbmgkbqnnh.supabase.co/functions/v1/soop-proxy";
 const UP_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 const ALL_CATEGORY = "전체";
@@ -51,7 +50,8 @@ let songs = mergeSongs();
 let authUser = null;
 let authUserGeneration = 0;
 let editorEmails = [];
-const ownerEmail = OWNER_EMAIL;
+// 소유자인지는 Supabase의 jeongwa_is_owner()로만 확인한다. 소유자 이메일은 사이트 코드에 적지 않는다.
+let ownerSignedIn = false;
 let upEvents = [...legacyUpEvents];
 let activeUpEventId = null;
 let upRankingRefreshTimer = null;
@@ -141,13 +141,8 @@ function isSignedIn() {
   return Boolean(authUser?.email);
 }
 
-function isEditorEmail(email) {
-  const normalized = normalizeEmail(email);
-  return Boolean(normalized && (normalized === ownerEmail || editorEmails.includes(normalized)));
-}
-
 function canEdit() {
-  return isSignedIn() && isEditorEmail(authUser.email);
+  return isSignedIn() && (ownerSignedIn || editorEmails.includes(normalizeEmail(authUser.email)));
 }
 
 // Calendar uses the existing authenticated client and editor permissions.
@@ -158,7 +153,7 @@ window.jeongwaCalendarAccess = Object.freeze({
 });
 
 function canManageEditors() {
-  return isSignedIn() && normalizeEmail(authUser.email) === normalizeEmail(ownerEmail);
+  return isSignedIn() && ownerSignedIn;
 }
 
 function displayNameFromEmail(email) {
@@ -1187,6 +1182,7 @@ async function logout() {
   const signedOutEverywhere = await signOutSafely();
   authUser = null;
   editorEmails = [];
+  ownerSignedIn = false;
   upEvents = [];
   setAuthMenu(false);
   setFabMenu(false);
@@ -1202,15 +1198,23 @@ async function refreshEditorEmails() {
   const userId = authUser?.id || null;
   if (!isSignedIn()) {
     editorEmails = [];
+    ownerSignedIn = false;
     return;
   }
 
-  const { data, error } = await authDb
-    .from("editors")
-    .select("email")
-    .order("email", { ascending: true });
+  const [{ data, error }, owner] = await Promise.all([
+    authDb
+      .from("editors")
+      .select("email")
+      .order("email", { ascending: true }),
+    Promise.resolve()
+      .then(() => authDb.rpc("jeongwa_is_owner"))
+      .catch((ownerError) => ({ data: null, error: ownerError })),
+  ]);
 
   if (generation !== authUserGeneration || userId !== (authUser?.id || null)) return;
+  ownerSignedIn = !owner?.error && owner?.data === true;
+  if (owner?.error) console.warn("소유자 확인을 하지 못했습니다.", owner.error.message || owner.error);
   if (error) {
     console.warn("편집자 목록을 불러오지 못했습니다.", error.message);
     editorEmails = [];
@@ -1319,6 +1323,7 @@ async function applyAuthSession(session) {
   if ((session?.user?.id || null) !== (authUser?.id || null)) {
     ++authUserGeneration;
     editorEmails = [];
+    ownerSignedIn = false;
     closeEditingUi();
   }
   const generation = authUserGeneration;
@@ -1469,15 +1474,14 @@ function renderAdmin() {
 
 function renderEditorList() {
   const list = $("#editor-list");
-  const emails = uniqueEmails([ownerEmail, ...editorEmails]);
+  // 소유자 줄은 소유자 본인에게만 자기 주소로 보이고, 다른 편집자에게는 "소유자 계정"으로만 보인다.
+  const ownerLabel = ownerSignedIn ? normalizeEmail(authUser?.email) : "";
+  const rows = [
+    { label: ownerLabel || "소유자 계정", owner: true },
+    ...editorEmails.filter((email) => email !== ownerLabel).map((email) => ({ label: email, owner: false })),
+  ];
 
-  if (!emails.length) {
-    list.innerHTML = '<p class="admin-empty">편집자가 없습니다.</p>';
-    return;
-  }
-
-  list.innerHTML = emails.map((email) => {
-    const owner = email === ownerEmail;
+  list.innerHTML = rows.map(({ label: email, owner }) => {
     return `
       <div class="editor-item">
         <div>
@@ -1523,7 +1527,7 @@ async function addEditorEmail(email) {
 
 async function removeEditorEmail(email) {
   const normalized = normalizeEmail(email);
-  if (normalized === ownerEmail) return;
+  if (ownerSignedIn && normalized === normalizeEmail(authUser?.email)) return;
 
   if (!canManageEditors()) {
     $("#editor-status").textContent = "소유자만 편집자를 관리할 수 있습니다.";
