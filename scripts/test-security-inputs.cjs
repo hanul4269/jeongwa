@@ -113,7 +113,7 @@ test("external stylesheets are pinned to a release and verified with SHA-384 int
   }
 });
 
-const pages = ["index.html", "games.html", "marble-roulette/index.html"];
+const pages = ["index.html", "games.html", "marble-roulette/index.html", "privacy.html"];
 const readPage = page => fs.readFileSync(path.join(root, page), "utf8");
 const cspOf = page => {
   const match = readPage(page).match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)">/);

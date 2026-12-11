@@ -13,158 +13,116 @@ const section = name => {
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 const fakeUser = id => ({ id, email: id + "@example.invalid" });
 
-function reactionHarness() {
-  const response = deferred(), started = deferred(), messages = [];
-  const query = {
-    select() { return this; }, eq() { return this; }, delete() { return this; }, upsert() { return this; }, maybeSingle() { return this; },
-    then(yes, no) { started.resolve(); return response.promise.then(yes, no); },
-  };
+// 좋아요·즐겨찾기는 로그인 없이 이 브라우저에만 저장한다. 하네스에는 서버(authDb)가 없어서 서버를 부르면 실패한다.
+function reactionHarness(stored = null) {
+  const storage = new Map(stored === null ? [] : [["jeongwa-songbook-reactions", stored]]);
+  const messages = [];
+  let renders = 0;
   const context = vm.createContext({
-    authUser: fakeUser("test-a"), authUserGeneration: 0, songReactionsLoadGeneration: 0,
-    likeCountsBySong: new Map(), myReactionsBySong: new Map(), pendingReactionSongs: new Set(), songReactionsReady: true,
-    authDb: { rpc: async () => ({ data: {}, error: null }), from: table => { assert.equal(table, "song_reactions"); return query; } },
-    baseSongs: [{ id: 1 }, { id: 2 }],
-    render() {}, openLoginModal() {}, showNotice: text => messages.push(text),
+    reactionsStorageKey: "jeongwa-songbook-reactions",
+    localStorage: { getItem: key => (storage.has(key) ? storage.get(key) : null), setItem: (key, value) => { storage.set(key, String(value)); } },
+    authUser: null, authUserGeneration: 0, myReactionsBySong: new Map(),
+    editorEmails: [], upEvents: [], state: { favoritesOnly: false },
+    render() { renders += 1; }, openLoginModal() {}, closeLoginModal() {}, showNotice: text => messages.push(text),
   });
-  vm.runInContext(["isSignedIn", "reactionState", "fetchLikeCounts", "reactionSaveErrorMessage", "refreshSongReactions", "toggleSongReaction"].map(section).join("\n"), context);
-  const changeUser = user => {
-    context.authUser = user; ++context.authUserGeneration; ++context.songReactionsLoadGeneration;
-    context.myReactionsBySong.clear(); context.pendingReactionSongs.clear();
+  vm.runInContext(["isSignedIn", "reactionState", "loadLocalReactions", "saveLocalReactions", "toggleSongReaction"].map(section).join("\n"), context);
+  context.loadLocalReactions();
+  return { context, storage, messages, renders: () => renders };
+}
+const storedReactions = h => JSON.parse(h.storage.get("jeongwa-songbook-reactions"));
+
+test("likes and favorites are saved in this browser without logging in", () => {
+  const h = reactionHarness();
+  h.context.toggleSongReaction("[테스트용]-a", "favorite");
+  h.context.toggleSongReaction("[테스트용]-b", "like");
+  assert.deepEqual(storedReactions(h), { liked: ["[테스트용]-b"], favorited: ["[테스트용]-a"] });
+  assert.equal(h.renders(), 2);
+  assert.equal(h.messages.length, 0);
+  const reopened = reactionHarness(h.storage.get("jeongwa-songbook-reactions"));
+  assert.equal(reopened.context.reactionState("[테스트용]-a").favorited, true);
+  assert.equal(reopened.context.reactionState("[테스트용]-b").liked, true);
+});
+
+test("turning both reactions off removes the song from browser storage", () => {
+  const h = reactionHarness(JSON.stringify({ liked: ["[테스트용]-a"], favorited: ["[테스트용]-a"] }));
+  h.context.toggleSongReaction("[테스트용]-a", "like");
+  h.context.toggleSongReaction("[테스트용]-a", "favorite");
+  assert.deepEqual(storedReactions(h), { liked: [], favorited: [] });
+  assert.equal(h.context.myReactionsBySong.size, 0);
+});
+
+test("broken browser storage starts empty and a blocked save is explained", () => {
+  const h = reactionHarness("[테스트용] 깨진 값");
+  assert.equal(h.context.myReactionsBySong.size, 0);
+  h.context.localStorage.setItem = () => { throw new Error("[테스트용] 저장 불가"); };
+  h.context.toggleSongReaction("[테스트용]-a", "favorite");
+  assert.equal(h.context.reactionState("[테스트용]-a").favorited, true, "the choice still shows for this visit");
+  assert.match(h.messages[0], /이 브라우저에 저장하지 못했어요/);
+});
+
+test("unknown reaction types and empty song ids change nothing", () => {
+  const h = reactionHarness();
+  h.context.toggleSongReaction("", "favorite");
+  h.context.toggleSongReaction("[테스트용]-a", "[테스트용]");
+  assert.equal(h.context.myReactionsBySong.size, 0);
+  assert.equal(h.storage.size, 0);
+});
+
+// 예전에 시청자로 로그인해 둔 계정 정리: 서버 기록을 브라우저로 옮기고 지운 뒤 로그아웃한다.
+function retireHarness({ owner = { data: false, error: null }, editor = { data: false, error: null }, rows = [], storageFails = false } = {}) {
+  const h = reactionHarness();
+  const calls = [];
+  let loggedOut = 0;
+  if (storageFails) h.context.localStorage.setItem = () => { throw new Error("[테스트용] 저장 불가"); };
+  h.context.authUser = fakeUser("test-a");
+  h.context.authDb = {
+    rpc: async name => { calls.push(["rpc", name]); return name === "jeongwa_is_owner" ? owner : editor; },
+    from: table => {
+      let op = "select";
+      return {
+        select() { op = "select"; return this; },
+        delete() { op = "delete"; return this; },
+        eq: async (column, value) => { calls.push([op, table, column, value]); return op === "select" ? { data: rows, error: null } : { error: null }; },
+      };
+    },
   };
-  return { context, response, started, messages, changeUser };
+  h.context.logout = async () => { loggedOut += 1; h.context.authUser = null; h.context.authUserGeneration += 1; };
+  vm.runInContext(section("retireViewerSession"), h.context);
+  return { ...h, calls, loggedOut: () => loggedOut };
 }
 
-test("a private read cannot repopulate reactions after logout", async () => {
-  const h = reactionHarness(), pending = h.context.refreshSongReactions();
-  await h.started.promise;
-  h.changeUser(null);
-  h.response.resolve({ data: [{ song_id: "[테스트용]-song", liked: true, favorited: true }], error: null });
-  assert.equal(await pending, false);
-  assert.equal(h.context.myReactionsBySong.size, 0);
+test("an old viewer login moves its server favorites into this browser, deletes them and signs out", async () => {
+  const h = retireHarness({ rows: [
+    { song_id: "[테스트용]-a", liked: true, favorited: false },
+    { song_id: "[테스트용]-b", liked: false, favorited: true },
+  ] });
+  assert.equal(await h.context.retireViewerSession(), true);
+  assert.deepEqual(storedReactions(h), { liked: ["[테스트용]-a"], favorited: ["[테스트용]-b"] });
+  assert.deepEqual(h.calls.filter(call => call[0] === "delete"), [["delete", "song_reactions", "user_id", "test-a"]]);
+  assert.equal(h.loggedOut(), 1);
+  assert.match(h.messages.at(-1), /로그인은 편집자 전용/);
 });
 
-test("a previous account's private read cannot overwrite a new account's state", async () => {
-  const h = reactionHarness(), pending = h.context.refreshSongReactions();
-  await h.started.promise;
-  h.changeUser(fakeUser("test-b"));
-  h.context.myReactionsBySong.set("[테스트용]-b", { liked: false, favorited: true });
-  h.response.resolve({ data: [{ song_id: "[테스트용]-a", liked: true, favorited: true }], error: null });
-  assert.equal(await pending, false);
-  assert.deepEqual([...h.context.myReactionsBySong.keys()], ["[테스트용]-b"]);
+test("an editor or the owner is never signed out by the viewer clean-up", async () => {
+  for (const flags of [{ editor: { data: true, error: null } }, { owner: { data: true, error: null } }]) {
+    const h = retireHarness(flags);
+    assert.equal(await h.context.retireViewerSession(), false);
+    assert.equal(h.loggedOut(), 0);
+    assert.equal(h.calls.filter(call => call[0] !== "rpc").length, 0);
+  }
 });
 
-test("reactions cannot be changed while the current account's private state is still loading", async () => {
-  const h = reactionHarness(), pending = h.context.refreshSongReactions();
-  await h.started.promise;
-  assert.equal(h.context.songReactionsReady, null);
-  await h.context.toggleSongReaction("[테스트용]-song", "favorite");
-  assert.equal(h.context.pendingReactionSongs.size, 0);
-  assert.equal(h.context.myReactionsBySong.size, 0);
-  assert.match(h.messages[0], /정보를 확인하고/);
-  h.response.resolve({ data: [{ song_id: "[테스트용]-song", liked: true, favorited: true }], error: null });
-  assert.equal(await pending, true);
-  assert.equal(h.context.songReactionsReady, true);
-  assert.equal(h.context.myReactionsBySong.get("[테스트용]-song").favorited, true);
+test("a failed editor check signs nobody out", async () => {
+  const h = retireHarness({ editor: { data: null, error: { message: "[테스트용] 연결 끊김" } } });
+  assert.equal(await h.context.retireViewerSession(), false);
+  assert.equal(h.loggedOut(), 0);
 });
 
-test("an account change blocks reaction writes while the editor lookup is still pending", async () => {
-  const h = reactionHarness(), editors = deferred();
-  Object.assign(h.context, {
-    refreshEditorEmails: () => editors.promise, canEdit: () => false,
-    refreshSharedSongData: async () => true, refreshSharedUpEvents: async () => true,
-    updateAuthUi() {}, closeEditingUi() {},
-  });
-  vm.runInContext(["clean", "normalizeEmail", "applyAuthSession"].map(section).join("\n"), h.context);
-  const applying = h.context.applyAuthSession({ user: fakeUser("test-b") });
-  assert.equal(h.context.authUser.id, "test-b");
-  assert.equal(h.context.songReactionsReady, null);
-  await h.context.toggleSongReaction("[테스트용]-song", "favorite");
-  assert.equal(h.context.pendingReactionSongs.size, 0);
-  assert.match(h.messages[0], /정보를 확인하고/);
-  editors.resolve();
-  await h.started.promise;
-  assert.equal(h.context.songReactionsReady, null);
-  h.response.resolve({ data: [{ song_id: "[테스트용]-song", liked: false, favorited: true }], error: null });
-  await applying;
-  assert.equal(h.context.songReactionsReady, true);
-  assert.equal(h.context.myReactionsBySong.get("[테스트용]-song").favorited, true);
-});
-
-test("logout blocks reaction writes immediately while SDK sign-out is pending", async () => {
-  const h = reactionHarness(), signout = deferred();
-  h.context.authDb.auth = { signOut: () => signout.promise };
-  h.context.state = { favoritesOnly: true };
-  for (const name of ["setAuthMenu", "setFabMenu", "closeEditingUi", "updateAuthUi"]) h.context[name] = () => {};
-  vm.runInContext(["signOutSafely", "logout"].map(section).join("\n"), h.context);
-  const signingOut = h.context.logout();
-  assert.equal(h.context.songReactionsReady, null);
-  await h.context.toggleSongReaction("[테스트용]-song", "favorite");
-  assert.equal(h.context.pendingReactionSongs.size, 0);
-  assert.match(h.messages[0], /정보를 확인하고/);
-  signout.resolve({ error: null });
-  await signingOut;
-  assert.equal(h.context.authUser, null);
-});
-
-test("a late mutation failure cannot restore a logged-out account's favorites", async () => {
-  const h = reactionHarness();
-  h.context.myReactionsBySong.set("[테스트용]-song", { liked: true, favorited: true });
-  const pending = h.context.toggleSongReaction("[테스트용]-song", "like");
-  await h.started.promise;
-  h.changeUser(null);
-  h.response.resolve({ error: { message: "[테스트용] 권한이 변경됨" } });
-  await pending;
-  assert.equal(h.context.myReactionsBySong.size, 0);
-  assert.equal(h.messages.length, 0);
-});
-
-test("an old mutation completion cannot clear the next account's pending operation", async () => {
-  const h = reactionHarness();
-  const pending = h.context.toggleSongReaction("[테스트용]-song", "favorite");
-  await h.started.promise;
-  h.changeUser(fakeUser("test-b"));
-  h.context.pendingReactionSongs.add("[테스트용]-song");
-  h.context.myReactionsBySong.set("[테스트용]-song", { liked: false, favorited: true });
-  h.response.resolve({ error: null });
-  await pending;
-  assert(h.context.pendingReactionSongs.has("[테스트용]-song"));
-  assert.equal(h.context.myReactionsBySong.get("[테스트용]-song").favorited, true);
-});
-
-test("zero-row reaction deletion preserves the visible reaction and reports uncertainty", async () => {
-  const h = reactionHarness();
-  h.context.myReactionsBySong.set("[테스트용]-song", { liked: true, favorited: false });
-  h.context.likeCountsBySong.set("[테스트용]-song", 2);
-  const pending = h.context.toggleSongReaction("[테스트용]-song", "like");
-  await h.started.promise;
-  h.response.resolve({ data: null, error: null });
-  await pending;
-  assert.equal(h.context.myReactionsBySong.get("[테스트용]-song").liked, true);
-  assert.equal(h.context.likeCountsBySong.get("[테스트용]-song"), 2);
-  assert.equal(h.context.pendingReactionSongs.size, 0);
-  assert.match(h.messages[0], /저장 결과를 확인하지 못/);
-});
-
-test("a rejected reaction request clears pending state and restores the prior value", async () => {
-  const h = reactionHarness();
-  const pending = h.context.toggleSongReaction("[테스트용]-song", "favorite");
-  await h.started.promise;
-  h.response.reject(new Error("[테스트용] 연결 끊김"));
-  await pending;
-  assert.equal(h.context.pendingReactionSongs.size, 0);
-  assert.equal(h.context.myReactionsBySong.get("[테스트용]-song").favorited, false);
-  assert.match(h.messages[0], /연결 끊김/);
-});
-
-test("a matching reaction delete response commits the visible removal", async () => {
-  const h = reactionHarness();
-  h.context.myReactionsBySong.set("[테스트용]-song", { liked: true, favorited: false });
-  const pending = h.context.toggleSongReaction("[테스트용]-song", "like");
-  await h.started.promise;
-  h.response.resolve({ data: { user_id: "test-a", song_id: "[테스트용]-song" }, error: null });
-  await pending;
-  assert.equal(h.context.myReactionsBySong.size, 0);
-  assert.equal(h.messages.length, 0);
+test("the server copy is kept when this browser cannot store it", async () => {
+  const h = retireHarness({ storageFails: true, rows: [{ song_id: "[테스트용]-a", liked: true, favorited: true }] });
+  assert.equal(await h.context.retireViewerSession(), true);
+  assert.equal(h.calls.filter(call => call[0] === "delete").length, 0);
+  assert.equal(h.loggedOut(), 1);
 });
 
 function deletionHarness(result) {
@@ -308,8 +266,9 @@ test("a successful sign-out leaves storage to the SDK and raises no warning", as
 });
 
 test("logout tells the user when other devices could not be signed out", async () => {
-  const h = reactionHarness();
-  h.context.authDb.auth = { signOut: async () => ({ error: { message: "[테스트용] 연결 끊김" } }) };
+  const h = reactionHarness(JSON.stringify({ liked: [], favorited: ["[테스트용]-a"] }));
+  h.context.authUser = fakeUser("test-a");
+  h.context.authDb = { auth: { signOut: async () => ({ error: { message: "[테스트용] 연결 끊김" } }) } };
   h.context.state = { favoritesOnly: true };
   h.context.signOutSafely = async () => false;
   let closed = 0;
@@ -320,6 +279,8 @@ test("logout tells the user when other devices could not be signed out", async (
   assert.equal(closed, 1);
   assert.equal(h.context.authUser, null);
   assert.match(h.messages.at(-1), /다른 기기의 로그아웃은 확인하지 못했어요/);
+  assert.equal(h.context.reactionState("[테스트용]-a").favorited, true, "browser favorites stay after logout");
+  assert.equal(h.context.state.favoritesOnly, true);
 });
 
 test("closing editing screens also empties the previous account's editor list", () => {
@@ -338,10 +299,12 @@ test("closing editing screens also empties the previous account's editor list", 
 });
 
 test("an account change closes editing screens before any lookup finishes", async () => {
-  const h = reactionHarness(), editors = deferred();
-  let closed = 0;
+  const h = reactionHarness(JSON.stringify({ liked: [], favorited: ["[테스트용]-a"] }));
+  const editors = deferred();
+  let closed = 0, retired = 0;
   Object.assign(h.context, {
     refreshEditorEmails: () => editors.promise, canEdit: () => false,
+    retireViewerSession: async () => { retired += 1; return false; },
     refreshSharedSongData: async () => true, refreshSharedUpEvents: async () => true,
     updateAuthUi() {}, closeEditingUi() { closed += 1; },
   });
@@ -349,9 +312,9 @@ test("an account change closes editing screens before any lookup finishes", asyn
   const applying = h.context.applyAuthSession({ user: fakeUser("test-b") });
   assert.equal(closed, 1);
   editors.resolve();
-  await h.started.promise;
-  h.response.resolve({ data: [], error: null });
   await applying;
+  assert.equal(retired, 1, "a signed-in non-editor goes through the viewer clean-up");
+  assert.equal(h.context.reactionState("[테스트용]-a").favorited, true, "an account change keeps browser favorites");
   const refreshing = h.context.applyAuthSession({ user: fakeUser("test-b") });
   assert.equal(closed, 1, "same-account token refresh keeps open editing screens");
   await refreshing;
@@ -364,8 +327,7 @@ function coverFillHarness() {
     $: selector => elements.get(selector),
     authUser: fakeUser("test-a"), authUserGeneration: 0, coverFillRunning: false, coverFillCancelled: false, songCoverColumnReady: true,
     coverFillCandidates: () => [{ id: "[테스트용]-1", title: "[테스트용] 곡", artist: "[테스트용] 가수" }],
-    itunesSearch: () => { searched.resolve(); return search.promise; },
-    bestCoverMatch: (_song, results) => results[0] || null,
+    findCoverMatch: async () => { searched.resolve(); return (await search.promise)[0] || null; },
     itunesArtwork: url => url,
     persistSongCover: async (song, coverUrl) => { saved.push([song.id, coverUrl]); },
     canEdit: () => true, refreshSongs() {}, render() {}, wait: async () => {},
@@ -412,7 +374,7 @@ test("Apple cover search reads JSON without injecting a script or sending cookie
     fetch: async (url, options) => { requests.push({ url, options }); return { ok: true, json: async () => ({ results: [{ trackName: "[테스트용]" }] }) }; },
     itunesCountryFor: () => "JP",
   });
-  vm.runInContext(section("itunesSearch"), context);
+  vm.runInContext(section("itunesRequest") + section("itunesSearch"), context);
   const results = await context.itunesSearch({ title: "[테스트용] 곡", artist: "[테스트용] 가수", category: "J-POP" });
   assert.equal(results.length, 1);
   assert.equal(requests.length, 1);
@@ -422,51 +384,53 @@ test("Apple cover search reads JSON without injecting a script or sending cookie
   assert.doesNotMatch(source, /createElement\("script"\)/);
 });
 
-function likeCountHarness(rpcImpl) {
-  const calls = [];
+// 한국 스토어 검색이 비면 미국 스토어 결과를 한국 스토어 번호 조회로 한국어 이름과 맞춰 본다.
+function coverMatchHarness(storeResults) {
+  const requests = [];
   const context = vm.createContext({
-    baseSongs: [{ id: 1 }, { id: 2 }, { id: 385 }],
-    authDb: { rpc: async (name, params) => { calls.push({ name, params }); return rpcImpl(name, params); } },
+    URLSearchParams, AbortController,
+    window: { setTimeout: () => 1, clearTimeout() {} },
+    wait: async () => {},
+    fetch: async (url, options) => {
+      requests.push({ url, options });
+      const parsed = new URL(url);
+      const key = parsed.pathname === "/lookup" ? "lookup" : parsed.searchParams.get("country");
+      return { ok: true, json: async () => ({ results: storeResults[key] || [] }) };
+    },
   });
-  vm.runInContext(section("fetchLikeCounts"), context);
-  return { context, calls };
+  vm.runInContext(["normalize", "catalogText", "tokenSimilarity", "catalogVariants", "directTextSimilarity", "textSimilarity", "itunesCountryFor", "itunesRequest", "itunesSearch", "withKoreanStoreNames", "findCoverMatch", "bestCoverMatch"].map(section).join("\n"), context);
+  return { context, requests };
 }
-const plain = value => JSON.parse(JSON.stringify(value));
 
-test("like counts use the bounded map with the base song list", async () => {
-  const h = likeCountHarness(() => ({ data: { "1": 3, "custom-1730000000000-0-abc123": 1 }, error: null }));
-  const { counts, error } = await h.context.fetchLikeCounts();
-  assert.equal(error, null);
-  assert.deepEqual(plain(counts), [["1", 3], ["custom-1730000000000-0-abc123", 1]]);
-  assert.equal(h.calls.length, 1);
-  assert.equal(h.calls[0].name, "jeongwa_song_like_count_map");
-  assert.deepEqual([...h.calls[0].params.p_base_song_ids], ["1", "2", "385"]);
+const usStoreResults = [
+  { trackId: 11, trackName: "Breath (Live)", artistName: "[테스트용] Singer", collectionName: "Live", artworkUrl100: "https://example.invalid/live.jpg" },
+  { trackId: 12, trackName: "Breath", artistName: "[테스트용] Singer", collectionName: "Album", artworkUrl100: "https://example.invalid/original.jpg" },
+  { trackId: 13, trackName: "Love Poem", artistName: "[테스트용] Other", collectionName: "Album", artworkUrl100: "https://example.invalid/other.jpg" },
+];
+const krLookupResults = [
+  { trackId: 11, trackName: "숨 (Live)", artistName: "가수" },
+  { trackId: 12, trackName: "숨", artistName: "가수" },
+  { trackId: 13, trackName: "Love poem", artistName: "다른 가수" },
+];
+
+test("K-POP cover search falls back to the US store and matches Korean names", async () => {
+  const h = coverMatchHarness({ KR: [], US: usStoreResults, lookup: krLookupResults });
+  const match = await h.context.findCoverMatch({ title: "숨", artist: "가수", category: "K-POP" });
+  assert.equal(match?.artworkUrl100, "https://example.invalid/original.jpg", "original version is preferred over live");
+  assert.deepEqual(h.requests.map(({ url }) => new URL(url).pathname + " " + (new URL(url).searchParams.get("country") || "")), ["/search KR", "/search US", "/lookup KR"]);
+  assert.equal(new URL(h.requests[2].url).searchParams.get("id"), "11,12,13");
+  h.requests.forEach(({ options }) => assert.equal(options.credentials, "omit"));
 });
 
-test("like counts fall back to the existing function until the new one is installed", async () => {
-  const h = likeCountHarness(name => name === "jeongwa_song_like_count_map"
-    ? { data: null, error: { code: "PGRST202", message: "[테스트용] 함수 없음" } }
-    : { data: [{ song_id: "2", like_count: 4 }], error: null });
-  const { counts, error } = await h.context.fetchLikeCounts();
-  assert.equal(error, null);
-  assert.deepEqual(plain(counts), [["2", 4]]);
-  assert.deepEqual(h.calls.map(call => call.name), ["jeongwa_song_like_count_map", "jeongwa_song_like_counts"]);
+test("K-POP cover search skips a song whose title or artist does not match", async () => {
+  const h = coverMatchHarness({ KR: [], US: usStoreResults, lookup: krLookupResults });
+  assert.equal(await h.context.findCoverMatch({ title: "숨", artist: "엉뚱한사람", category: "K-POP" }), null);
+  assert.equal(await h.context.findCoverMatch({ title: "없는 노래", artist: "가수", category: "K-POP" }), null);
+  assert.equal(await h.context.findCoverMatch({ title: "Brea", artist: "가수", category: "K-POP" }), null, "a word cut short is not the same title");
 });
 
-test("other like count errors are reported instead of silently falling back", async () => {
-  const h = likeCountHarness(() => ({ data: null, error: { code: "500", message: "[테스트용] 서버 오류" } }));
-  const { counts, error } = await h.context.fetchLikeCounts();
-  assert.deepEqual(plain(counts), []);
-  assert.equal(error.code, "500");
-  assert.equal(h.calls.length, 1);
-});
-
-test("a rejected song reaction shows a Korean explanation", async () => {
-  const h = reactionHarness();
-  const pending = h.context.toggleSongReaction("[테스트용]-song", "like");
-  await h.started.promise;
-  h.response.resolve({ error: { code: "23514", message: "new row violates check constraint" } });
-  await pending;
-  assert.match(h.messages.at(-1), /이 곡에는 좋아요·즐겨찾기를 저장할 수 없어요/);
-  assert.doesNotMatch(h.messages.at(-1), /violates/);
+test("J-POP and POP cover search stays in its own store", async () => {
+  const h = coverMatchHarness({ JP: [], US: usStoreResults, lookup: krLookupResults });
+  assert.equal(await h.context.findCoverMatch({ title: "숨", artist: "가수", category: "J-POP" }), null);
+  assert.equal(h.requests.length, 1);
 });

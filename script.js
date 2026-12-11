@@ -3,6 +3,8 @@ const storageKey = "jeongwa-songbook-added-songs";
 const editsStorageKey = "jeongwa-songbook-edited-songs";
 const upEventsStorageKey = "jeongwa-songbook-up-events";
 const viewModeStorageKey = "jeongwa-songbook-view-mode";
+// 좋아요·즐겨찾기는 이 브라우저에만 저장한다(서버로 보내지 않는다).
+const reactionsStorageKey = "jeongwa-songbook-reactions";
 const SUPABASE_URL = "https://ftdptxblxijbmgkbqnnh.supabase.co";
 const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_3_tpgX3yEvfGrGvFdhRUzA_qQuemlEh";
 const OWNER_EMAIL = "riosniper12@gmail.com";
@@ -48,7 +50,6 @@ let editedSongsById = { ...legacyEditedSongsById };
 let songs = mergeSongs();
 let authUser = null;
 let authUserGeneration = 0;
-let songReactionsLoadGeneration = 0;
 let editorEmails = [];
 const ownerEmail = OWNER_EMAIL;
 let upEvents = [...legacyUpEvents];
@@ -73,10 +74,7 @@ let searchRenderTimer = 0;
 let initialSongbookDataReady = false;
 let coverFillCancelled = false;
 let coverFillRunning = false;
-let songReactionsReady = null;
-const likeCountsBySong = new Map();
 const myReactionsBySong = new Map();
-const pendingReactionSongs = new Set();
 
 const authDb = window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
   auth: {
@@ -596,15 +594,12 @@ function reactionState(songId) {
 function reactionMarkup(song) {
   const songId = String(song.id);
   const reaction = reactionState(songId);
-  const likeCount = likeCountsBySong.get(songId) || 0;
-  const pending = pendingReactionSongs.has(songId);
   return `
     <div class="song-reactions" aria-label="${escapeHtml(song.title)} 반응">
-      <button class="song-reaction-btn like${reaction.liked ? " active" : ""}" type="button" data-song-reaction="like" data-reaction-song-id="${escapeHtml(songId)}" aria-label="좋아요${reaction.liked ? " 취소" : ""}" title="좋아요" aria-pressed="${reaction.liked}"${pending ? " disabled" : ""}>
+      <button class="song-reaction-btn like${reaction.liked ? " active" : ""}" type="button" data-song-reaction="like" data-reaction-song-id="${escapeHtml(songId)}" aria-label="좋아요${reaction.liked ? " 취소" : ""}" title="좋아요 (이 브라우저에만 저장)" aria-pressed="${reaction.liked}">
         <i data-lucide="heart" aria-hidden="true"></i>
-        <span>${Number(likeCount).toLocaleString("ko-KR")}</span>
       </button>
-      <button class="song-reaction-btn favorite${reaction.favorited ? " active" : ""}" type="button" data-song-reaction="favorite" data-reaction-song-id="${escapeHtml(songId)}" aria-label="즐겨찾기${reaction.favorited ? " 해제" : ""}" title="즐겨찾기" aria-pressed="${reaction.favorited}"${pending ? " disabled" : ""}>
+      <button class="song-reaction-btn favorite${reaction.favorited ? " active" : ""}" type="button" data-song-reaction="favorite" data-reaction-song-id="${escapeHtml(songId)}" aria-label="즐겨찾기${reaction.favorited ? " 해제" : ""}" title="즐겨찾기 (이 브라우저에만 저장)" aria-pressed="${reaction.favorited}">
         <i data-lucide="star" aria-hidden="true"></i>
       </button>
     </div>
@@ -1188,16 +1183,11 @@ async function signOutSafely() {
 
 async function logout() {
   ++authUserGeneration;
-  ++songReactionsLoadGeneration;
-  songReactionsReady = null;
-  pendingReactionSongs.clear();
   closeEditingUi();
   const signedOutEverywhere = await signOutSafely();
   authUser = null;
   editorEmails = [];
   upEvents = [];
-  myReactionsBySong.clear();
-  state.favoritesOnly = false;
   setAuthMenu(false);
   setFabMenu(false);
   updateAuthUi();
@@ -1230,150 +1220,104 @@ async function refreshEditorEmails() {
   editorEmails = uniqueEmails((data || []).map((row) => row.email));
 }
 
-// 실제 곡의 좋아요 수만 한 덩어리로 받는다. 새 집계 기능이 아직 DB에 없으면 기존 기능을 쓴다.
-async function fetchLikeCounts() {
-  const baseSongIds = baseSongs.map((song) => String(song.id));
-  const { data, error } = await authDb.rpc("jeongwa_song_like_count_map", { p_base_song_ids: baseSongIds });
-  if (!error) {
-    const counts = data && typeof data === "object" && !Array.isArray(data) ? Object.entries(data) : [];
-    return { counts, error: null };
-  }
-  if (error.code !== "PGRST202") return { counts: [], error };
-
-  const legacy = await authDb.rpc("jeongwa_song_like_counts");
-  if (legacy.error) return { counts: [], error: legacy.error };
-  return { counts: (legacy.data || []).map((row) => [row.song_id, row.like_count]), error: null };
-}
-
-function reactionSaveErrorMessage(error) {
-  if (error?.code === "23514") return "이 곡에는 좋아요·즐겨찾기를 저장할 수 없어요. 새로고침 후 다시 시도해주세요.";
-  return error?.message || "알 수 없는 오류가 발생했습니다.";
-}
-
-async function refreshSongReactions() {
-  const generation = authUserGeneration;
-  const requestId = ++songReactionsLoadGeneration;
-  const userId = authUser?.id || null;
-  const current = () => generation === authUserGeneration
-    && requestId === songReactionsLoadGeneration && userId === (authUser?.id || null);
-  likeCountsBySong.clear();
+// 좋아요·즐겨찾기는 로그인 없이 이 브라우저에만 저장한다. 서버로 보내지 않는다.
+function loadLocalReactions() {
   myReactionsBySong.clear();
-  songReactionsReady = null;
-
-  const { counts, error: countsError } = await fetchLikeCounts();
-  if (!current()) return false;
-  if (countsError) {
-    songReactionsReady = false;
-    return false;
+  let stored = {};
+  try {
+    stored = JSON.parse(localStorage.getItem(reactionsStorageKey) || "{}") || {};
+  } catch {
+    stored = {};
   }
-
-  counts.forEach(([songId, likeCount]) => {
-    likeCountsBySong.set(String(songId), Number(likeCount) || 0);
+  const liked = new Set(Array.isArray(stored.liked) ? stored.liked.map(String) : []);
+  const favorited = new Set(Array.isArray(stored.favorited) ? stored.favorited.map(String) : []);
+  new Set([...liked, ...favorited]).forEach((songId) => {
+    if (songId) myReactionsBySong.set(songId, { liked: liked.has(songId), favorited: favorited.has(songId) });
   });
-
-  if (!userId) { songReactionsReady = true; return true; }
-
-  const { data: mine, error: mineError } = await authDb
-    .from("song_reactions")
-    .select("song_id, liked, favorited")
-    .eq("user_id", userId);
-
-  if (!current()) return false;
-  if (mineError) {
-    songReactionsReady = false;
-    return false;
-  }
-
-  (mine || []).forEach((row) => {
-    myReactionsBySong.set(String(row.song_id), {
-      liked: Boolean(row.liked),
-      favorited: Boolean(row.favorited),
-    });
-  });
-  songReactionsReady = true;
-  return true;
 }
 
-async function toggleSongReaction(songId, type) {
-  if (!isSignedIn()) {
-    openLoginModal();
-    $("#login-status").textContent = "좋아요와 즐겨찾기는 로그인 후 사용할 수 있습니다.";
-    return;
+function saveLocalReactions() {
+  const liked = [];
+  const favorited = [];
+  myReactionsBySong.forEach((reaction, songId) => {
+    if (reaction.liked) liked.push(songId);
+    if (reaction.favorited) favorited.push(songId);
+  });
+  try {
+    localStorage.setItem(reactionsStorageKey, JSON.stringify({ liked, favorited }));
+    return true;
+  } catch {
+    return false;
   }
+}
 
-  if (songReactionsReady !== true) {
-    showNotice(songReactionsReady === null
-      ? "좋아요와 즐겨찾기 정보를 확인하고 있어요. 잠시 후 다시 시도해주세요."
-      : "좋아요와 즐겨찾기를 불러오지 못했습니다. 새로고침 후 다시 시도해주세요.");
-    return;
-  }
-
-  const id = String(songId);
-  if (pendingReactionSongs.has(id)) return;
-  const generation = authUserGeneration;
-  const userId = authUser.id;
-  const before = { ...reactionState(id) };
+function toggleSongReaction(songId, type) {
+  const id = String(songId ?? "");
+  if (!id || (type !== "like" && type !== "favorite")) return;
+  const before = reactionState(id);
   const after = {
     liked: type === "like" ? !before.liked : before.liked,
     favorited: type === "favorite" ? !before.favorited : before.favorited,
   };
-  const beforeCount = likeCountsBySong.get(id) || 0;
-
-  pendingReactionSongs.add(id);
-  myReactionsBySong.set(id, after);
-  if (type === "like") {
-    likeCountsBySong.set(id, Math.max(0, beforeCount + (after.liked ? 1 : -1)));
+  if (after.liked || after.favorited) myReactionsBySong.set(id, after);
+  else myReactionsBySong.delete(id);
+  if (!saveLocalReactions()) {
+    showNotice("이 브라우저에 저장하지 못했어요. 시크릿 창에서는 창을 닫으면 사라질 수 있어요.");
   }
   render();
+}
 
-  let error = null;
+// 예전에는 시청자도 Google로 로그인해 좋아요·즐겨찾기를 서버에 저장했다. 이제 로그인은 편집자 전용이다.
+// 편집자가 아닌 계정이 로그인돼 있으면 서버에 있던 기록을 이 브라우저로 옮기고, 서버 기록을 지운 뒤 로그아웃한다.
+// 편집자 여부를 확인하지 못하면 아무것도 하지 않는다(편집자를 잘못 로그아웃시키지 않기 위해).
+async function retireViewerSession() {
+  const generation = authUserGeneration;
+  const userId = authUser?.id || null;
+  if (!userId) return false;
+  let owner;
+  let editor;
   try {
-    if (!after.liked && !after.favorited) {
-      const result = await authDb
-        .from("song_reactions")
-        .delete()
-        .eq("user_id", userId)
-        .eq("song_id", id)
-        .select("user_id, song_id")
-        .maybeSingle();
-      error = result.error;
-      if (!error && (!result.data || result.data.user_id !== userId || String(result.data.song_id) !== id)) {
-        error = new Error("저장 결과를 확인하지 못했습니다. 새로고침 후 다시 확인해주세요.");
-      }
-    } else {
-      ({ error } = await authDb
-        .from("song_reactions")
-        .upsert({
-          user_id: userId,
-          song_id: id,
-          liked: after.liked,
-          favorited: after.favorited,
-          updated_at: new Date().toISOString(),
-        }, { onConflict: "user_id,song_id" }));
-    }
-  } catch (failure) {
-    error = failure;
+    [owner, editor] = await Promise.all([authDb.rpc("jeongwa_is_owner"), authDb.rpc("jeongwa_is_editor")]);
+  } catch {
+    return false;
   }
+  if (generation !== authUserGeneration || userId !== (authUser?.id || null)) return false;
+  if (owner?.error || editor?.error || owner?.data !== false || editor?.data !== false) return false;
 
-  if (generation !== authUserGeneration || userId !== authUser?.id) return;
-  pendingReactionSongs.delete(id);
-  if (error) {
-    myReactionsBySong.set(id, before);
-    likeCountsBySong.set(id, beforeCount);
-    showNotice(`저장하지 못했습니다: ${reactionSaveErrorMessage(error)}`);
-  } else if (!after.liked && !after.favorited) {
-    myReactionsBySong.delete(id);
+  try {
+    const { data, error } = await authDb
+      .from("song_reactions")
+      .select("song_id, liked, favorited")
+      .eq("user_id", userId);
+    if (!error && Array.isArray(data) && data.length) {
+      data.forEach((row) => {
+        const id = String(row.song_id ?? "");
+        if (!id) return;
+        const current = reactionState(id);
+        const merged = {
+          liked: current.liked || Boolean(row.liked),
+          favorited: current.favorited || Boolean(row.favorited),
+        };
+        if (merged.liked || merged.favorited) myReactionsBySong.set(id, merged);
+      });
+      // 이 브라우저에 옮겨 담은 뒤에만 서버 기록을 지운다.
+      if (saveLocalReactions()) {
+        await authDb.from("song_reactions").delete().eq("user_id", userId);
+      }
+    }
+  } catch {
+    /* 예전 기록을 옮기지 못해도 로그아웃은 계속한다. 서버에 남은 기록은 관리자가 정리한다. */
   }
-  render();
+  if (generation !== authUserGeneration || userId !== (authUser?.id || null)) return false;
+  await logout();
+  closeLoginModal();
+  showNotice("로그인은 편집자 전용이에요. 좋아요·즐겨찾기는 로그인 없이 이 브라우저에 저장돼요.");
+  return true;
 }
 
 async function applyAuthSession(session) {
   if ((session?.user?.id || null) !== (authUser?.id || null)) {
     ++authUserGeneration;
-    ++songReactionsLoadGeneration;
-    pendingReactionSongs.clear();
-    myReactionsBySong.clear();
-    songReactionsReady = null;
     editorEmails = [];
     closeEditingUi();
   }
@@ -1389,6 +1333,8 @@ async function applyAuthSession(session) {
 
   await refreshEditorEmails();
   if (generation !== authUserGeneration) return;
+  if (isSignedIn() && !canEdit() && await retireViewerSession()) return;
+  if (generation !== authUserGeneration) return;
   // 시작할 때 막 받은 곡 목록(30초 이내)은 다시 받지 않는다.
   const songDataOptions = { reuseRecentMs: 30 * 1000 };
   if (canEdit()) {
@@ -1396,9 +1342,9 @@ async function applyAuthSession(session) {
     const migratingLegacyData = hasLegacyData();
     await migrateLegacyData();
     if (generation !== authUserGeneration) return;
-    await Promise.all([refreshSharedSongData(migratingLegacyData ? {} : songDataOptions), refreshSharedUpEvents(), refreshSongReactions()]);
+    await Promise.all([refreshSharedSongData(migratingLegacyData ? {} : songDataOptions), refreshSharedUpEvents()]);
   } else {
-    await Promise.all([refreshSharedSongData(songDataOptions), refreshSharedUpEvents(), refreshSongReactions()]);
+    await Promise.all([refreshSharedSongData(songDataOptions), refreshSharedUpEvents()]);
   }
   if (generation !== authUserGeneration) return;
   updateAuthUi();
@@ -1407,7 +1353,7 @@ async function applyAuthSession(session) {
 
 async function initAuth() {
   authDb.auth.onAuthStateChange((event, session) => {
-    // 첫 로그인 상태는 아래에서 직접 한 번 반영한다. 같은 곡·이벤트·좋아요 정보를 시작할 때 두 번 받지 않는다.
+    // 첫 로그인 상태는 아래에서 직접 한 번 반영한다. 같은 곡·이벤트 정보를 시작할 때 두 번 받지 않는다.
     if (event === "INITIAL_SESSION") return;
     window.setTimeout(() => applyAuthSession(session), 0);
   });
@@ -1425,8 +1371,8 @@ async function initAuth() {
     // 주소에 붙은 문장을 그대로 보여 주면 누구나 가짜 안내문을 띄우는 링크를 만들 수 있다. 정해진 문구만 보여 준다.
     if (authErrorDetail) console.warn("로그인 오류 상세:", authErrorDetail.slice(0, 300));
     $("#login-status").textContent = authErrorCode === "access_denied"
-      ? "로그인이 취소되었거나 허용되지 않았습니다. 다시 시도해주세요."
-      : `로그인에 실패했습니다. 잠시 후 다시 시도해주세요.${/^[a-z_]{1,40}$/.test(authErrorCode) ? ` (${authErrorCode})` : ""}`;
+      ? "로그인이 취소되었거나 허용되지 않았습니다. 로그인은 등록된 편집자 계정만 할 수 있어요."
+      : `로그인에 실패했습니다. 등록된 편집자 계정인지 확인한 뒤 다시 시도해주세요.${/^[a-z_]{1,40}$/.test(authErrorCode) ? ` (${authErrorCode})` : ""}`;
   }
 
   const authCode = currentUrl.searchParams.get("code");
@@ -2499,7 +2445,9 @@ function parseBulkSongs(text, fallbackCategory) {
 }
 
 function catalogText(value) {
+  // "ROSÉ"와 "ROSE"처럼 알파벳 위 기호만 다른 이름은 같은 이름으로 본다.
   return normalize(value)
+    .normalize("NFKD").replace(/[\u0300-\u036f]/g, "").normalize("NFC")
     .replace(/\([^)]*\)|\[[^\]]*\]/g, " ")
     .replace(/\b(feat|featuring|ft|remaster(?:ed)?|version|ver)\b.*$/i, " ")
     .replace(/[^\p{L}\p{N}]+/gu, " ")
@@ -2530,7 +2478,10 @@ function directTextSimilarity(left, right) {
   const b = catalogText(right);
   if (!a || !b) return 0;
   if (a === b) return 1;
-  if (a.includes(b) || b.includes(a)) return 0.88;
+  // "벚꽃 엔딩"과 "벚꽃엔딩"처럼 띄어쓰기만 다른 이름은 같은 이름으로 본다.
+  if (a.replace(/ /g, "") === b.replace(/ /g, "")) return 0.96;
+  // 한쪽 이름이 다른 쪽에 낱말 단위로 들어 있을 때만 비슷하다고 본다("psycho"와 "psychopath"는 다른 이름).
+  if (` ${a} `.includes(` ${b} `) || ` ${b} `.includes(` ${a} `)) return 0.88;
   return tokenSimilarity(a, b);
 }
 
@@ -2551,19 +2502,12 @@ function itunesCountryFor(song) {
 }
 
 // 검색 결과는 데이터(JSON)로만 받는다. 외부 서버의 스크립트를 이 사이트에서 실행하지 않는다.
-async function itunesSearch(song) {
-  const params = new URLSearchParams({
-    term: `${song.title} ${song.artist}`.trim(),
-    country: itunesCountryFor(song),
-    media: "music",
-    entity: "song",
-    limit: "12",
-  });
+async function itunesRequest(path, params) {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 12000);
   let payload;
   try {
-    const response = await fetch(`https://itunes.apple.com/search?${params.toString()}`, {
+    const response = await fetch(`https://itunes.apple.com/${path}?${params.toString()}`, {
       credentials: "omit",
       signal: controller.signal,
     });
@@ -2578,16 +2522,72 @@ async function itunesSearch(song) {
   return Array.isArray(payload?.results) ? payload.results : [];
 }
 
-function bestCoverMatch(song, results) {
-  const ranked = results.map((result) => {
-    const titleScore = textSimilarity(song.title, result.trackName);
-    const artistScore = song.artist ? textSimilarity(song.artist, result.artistName) : 0.72;
-    return { result, titleScore, artistScore, score: titleScore * 0.74 + artistScore * 0.26 };
-  }).sort((a, b) => b.score - a.score);
+async function itunesSearch(song, country = itunesCountryFor(song)) {
+  return itunesRequest("search", new URLSearchParams({
+    term: `${song.title} ${song.artist}`.trim(),
+    country,
+    media: "music",
+    entity: "song",
+    limit: "12",
+  }));
+}
 
-  const best = ranked[0];
-  if (!best || best.titleScore < 0.78 || best.artistScore < 0.32 || best.score < 0.7) return null;
-  return best.result;
+// 다른 나라 스토어에서 찾은 곡을 한국 스토어에서 번호로 다시 조회해 한국어 제목·가수 이름을 붙인다.
+// (미국 스토어는 "숨 / 박효신"을 "Breath / Park Hyo Shin"처럼 영어 이름으로 돌려준다.)
+async function withKoreanStoreNames(results) {
+  const ids = [...new Set(results.map((result) => Number(result.trackId)).filter(Number.isSafeInteger))];
+  if (!ids.length) return results;
+  let korean = [];
+  try {
+    korean = await itunesRequest("lookup", new URLSearchParams({ id: ids.join(","), country: "KR" }));
+  } catch {
+    return results;
+  }
+  const koreanById = new Map(korean.map((item) => [Number(item.trackId), item]));
+  return results.map((result) => {
+    const local = koreanById.get(Number(result.trackId));
+    if (!local) return result;
+    return { ...result, altTrackName: local.trackName, altArtistName: local.artistName };
+  });
+}
+
+// 커버 자동채우기용 곡 찾기. 한국 스토어 검색이 곡을 돌려주지 않는 경우가 있어
+// K-POP·숙제곡은 한국에서 못 찾으면 미국 스토어에서 찾고, 한국어 이름으로 다시 맞춰 본다.
+async function findCoverMatch(song) {
+  const country = itunesCountryFor(song);
+  const localMatch = bestCoverMatch(song, await itunesSearch(song, country));
+  if (localMatch || country !== "KR") return localMatch;
+  await wait(400);
+  const foreign = await itunesSearch(song, "US");
+  if (!foreign.length) return null;
+  await wait(400);
+  return bestCoverMatch(song, await withKoreanStoreNames(foreign));
+}
+
+// 라이브·리믹스·반주(MR) 같은 다른 버전보다 원곡을 먼저 고른다. 곡 제목에 버전이 적혀 있으면 그대로 둔다.
+const COVER_VERSION_PATTERN = /\b(live|remix(?:es)?|inst\.?|instrumental|mr|karaoke|acoustic|sped up|slowed|a ?cappella|acapella|off ?vocal|remaster(?:ed)?|radio (?:edit|version))\b|라이브|리믹스|반주|남자키|여자키/i;
+
+function bestCoverMatch(song, results) {
+  const wantsVersion = COVER_VERSION_PATTERN.test(song.title || "");
+  const best = results.map((result) => {
+    const titleScore = Math.max(
+      textSimilarity(song.title, result.trackName),
+      result.altTrackName ? textSimilarity(song.title, result.altTrackName) : 0,
+    );
+    const artistScore = song.artist
+      ? Math.max(
+        textSimilarity(song.artist, result.artistName),
+        result.altArtistName ? textSimilarity(song.artist, result.altArtistName) : 0,
+      )
+      : 0.72;
+    const score = titleScore * 0.74 + artistScore * 0.26;
+    const otherVersion = !wantsVersion
+      && COVER_VERSION_PATTERN.test(`${result.trackName || ""} ${result.altTrackName || ""} ${result.collectionName || ""}`);
+    return { result, titleScore, artistScore, score, rank: score - (otherVersion ? 0.05 : 0) };
+  })
+    .filter((item) => item.titleScore >= 0.78 && item.artistScore >= 0.32 && item.score >= 0.7)
+    .sort((a, b) => b.rank - a.rank)[0];
+  return best ? best.result : null;
 }
 
 function wait(milliseconds) {
@@ -2676,9 +2676,8 @@ async function startCoverFill() {
     status.textContent = `${index + 1}/${candidates.length} · ${song.artist || "아티스트 미등록"} - ${song.title}`;
 
     try {
-      const results = await itunesSearch(song);
+      const result = await findCoverMatch(song);
       if (!mayContinue()) break;
-      const result = bestCoverMatch(song, results);
       const coverUrl = itunesArtwork(result?.artworkUrl100 || result?.artworkUrl60, 128);
       if (result && coverUrl) {
         await persistSongCover(song, coverUrl);
@@ -2721,15 +2720,6 @@ function bindEvents() {
   });
 
   $("#favorite-filter").addEventListener("click", () => {
-    if (!isSignedIn()) {
-      openLoginModal();
-      $("#login-status").textContent = "즐겨찾기는 로그인 후 사용할 수 있습니다.";
-      return;
-    }
-    if (songReactionsReady !== true) {
-      showNotice("먼저 Supabase 반응 기능 SQL을 실행해주세요.");
-      return;
-    }
     state.favoritesOnly = !state.favoritesOnly;
     render();
     updateRandomCount();
@@ -2809,6 +2799,7 @@ function bindEvents() {
   });
   $("#song-table-body").addEventListener("keydown", (event) => {
     if (event.key !== "Enter" && event.key !== " ") return;
+    if (isInteractiveTarget(event.target)) return;
     event.preventDefault();
     openSongEditFromElement(event.target);
   });
@@ -2818,6 +2809,7 @@ function bindEvents() {
   });
   $("#song-card-list").addEventListener("keydown", (event) => {
     if (event.key !== "Enter" && event.key !== " ") return;
+    if (isInteractiveTarget(event.target)) return;
     event.preventDefault();
     openSongEditFromElement(event.target);
   });
@@ -2827,6 +2819,7 @@ function bindEvents() {
   });
   $("#album-grid").addEventListener("keydown", (event) => {
     if (event.key !== "Enter" && event.key !== " ") return;
+    if (isInteractiveTarget(event.target)) return;
     event.preventDefault();
     openSongEditFromElement(event.target);
   });
@@ -3049,6 +3042,7 @@ function bindEvents() {
   });
 }
 
+loadLocalReactions();
 bindEvents();
 populateCategorySelects();
 bindRatingPickers();

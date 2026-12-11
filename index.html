@@ -41,7 +41,7 @@
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
   <link rel="preconnect" href="https://ftdptxblxijbmgkbqnnh.supabase.co" crossorigin>
   <link href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.css" rel="stylesheet" integrity="sha384-2nNKoOPayicGa+aRguOQuiZP+RqQ4G3jalfDeOgftkKD7zBM2gJXTwcFqCZltdv0" crossorigin="anonymous">
-  <link rel="stylesheet" href="styles.css?v=20261211-speed">
+  <link rel="stylesheet" href="styles.css?v=20261211-privacy">
   <link rel="stylesheet" href="home.css?v=20261020-schedule">
   <link rel="stylesheet" href="calendar.css?v=20261020-details">
 </head>
@@ -396,6 +396,7 @@
         <span>(홈페이지 운영 &amp; 버그 관련 문의)</span>
       </div>
       <p class="footer-copyright">© 2026 JEONGWA 사이트 모든 저작물의 권리는 원저작자에게 있습니다.</p>
+      <p class="footer-legal"><a href="privacy.html">개인정보 처리방침</a></p>
     </div>
   </footer>
 
@@ -418,8 +419,8 @@
       <div class="guide-section">
         <h3>좋아요와 즐겨찾기</h3>
         <ol class="guide-steps">
-          <li><strong>좋아요</strong><span>곡의 하트 버튼을 눌러 좋아요를 남길 수 있습니다.</span></li>
-          <li><strong>즐겨찾기</strong><span>로그인 후 별 버튼으로 곡을 저장하고, 상단 별 아이콘으로 저장한 곡만 모아봅니다.</span></li>
+          <li><strong>좋아요</strong><span>곡의 하트 버튼으로 마음에 드는 곡을 표시합니다. 로그인 없이 이 브라우저에만 저장됩니다.</span></li>
+          <li><strong>즐겨찾기</strong><span>별 버튼으로 곡을 저장하고, 상단 별 아이콘으로 저장한 곡만 모아봅니다. 로그인 없이 이 브라우저에만 저장되며, 브라우저 기록을 지우거나 다른 기기에서는 보이지 않습니다.</span></li>
         </ol>
       </div>
 
@@ -530,11 +531,11 @@
       <button class="modal-close" id="close-login" type="button" aria-label="닫기">×</button>
       <div class="modal-kicker">계정</div>
       <h2 id="login-title">로그인</h2>
-      <p class="login-copy">편집자는 등록된 Google 계정으로 로그인해주세요.</p>
+      <p class="login-copy">로그인은 노래책·일정을 관리하는 편집자 전용입니다. 등록된 Google 계정으로 로그인해주세요. 좋아요·즐겨찾기는 로그인 없이 사용할 수 있어요.</p>
       <p class="form-status" id="login-status" aria-live="polite"></p>
       <button class="google-login-btn" id="google-login-button" type="button">
-        <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" alt="" aria-hidden="true">
-        Google 계정으로 로그인
+        <span class="google-login-logo" aria-hidden="true"><img src="google-signin-light.svg" alt="" width="40" height="40"></span>
+        <span>Google 계정으로 로그인</span>
       </button>
     </section>
   </div>
@@ -801,7 +802,7 @@
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.118.0/dist/umd/supabase.min.js" integrity="sha384-UagCvVPT5XXA0Hx+nJYUAGBFseHT9zBgpJMSebsAxl9lciTwbT+39j5VfRjdP5Tp" crossorigin="anonymous"></script>
   <script src="songs-data.js"></script>
   <script src="songbook-session.js?v=20261019-calendar"></script>
-  <script src="script.js?v=20261211-speed"></script>
+  <script src="script.js?v=20261211-privacy"></script>
   <script src="game-navigation.js?v=20261019-calendar"></script>
   <script src="calendar-model.js?v=20261019-editing"></script>
   <script src="calendar-store.js?v=20261020-home"></script>
