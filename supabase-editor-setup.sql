@@ -68,9 +68,8 @@ for delete
 to authenticated
 using (public.jeongwa_is_owner());
 
-insert into public.editors (email)
-values ('jeongwazzang@gmail.com')
-on conflict (email) do nothing;
+-- 편집자 이메일은 공개 저장소에 적지 않는다.
+-- 사이트에 소유자 계정으로 로그인한 뒤 편집자 관리 화면에서 추가한다.
 
 create table if not exists public.song_changes (
   id text primary key,

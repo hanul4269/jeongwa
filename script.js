@@ -65,6 +65,11 @@ let songCoverColumnReady = null;
 let songTagsColumnReady = null;
 let songLyricsColumnReady = null;
 let sharedSongDataReady = false;
+// 곡 목록은 로그인 여부와 관계없이 같은 공개 데이터라, 방금 받은 목록은 로그인 상태를 반영할 때 다시 받지 않는다.
+let sharedSongDataLoadedAt = 0;
+// 검색어를 빠르게 입력하는 동안에는 곡 목록을 매번 다시 그리지 않고, 입력이 잠깐 멈추면 한 번 그린다.
+const SEARCH_RENDER_DELAY_MS = 120;
+let searchRenderTimer = 0;
 let initialSongbookDataReady = false;
 let coverFillCancelled = false;
 let coverFillRunning = false;
@@ -421,7 +426,9 @@ function upEventFromRow(row) {
   });
 }
 
-async function refreshSharedSongData() {
+async function refreshSharedSongData(options = {}) {
+  const reuseRecentMs = Number(options.reuseRecentMs) || 0;
+  if (reuseRecentMs > 0 && sharedSongDataReady && Date.now() - sharedSongDataLoadedAt < reuseRecentMs) return true;
   const requiredColumns = ["id", "record_type", "source_song_id", "category", "title", "artist", "inst_url", "jeongwa_clip_url", "skill_level", "memo", "created_at"];
   let data = null;
   let error = null;
@@ -488,6 +495,7 @@ async function refreshSharedSongData() {
   });
 
   sharedSongDataReady = true;
+  sharedSongDataLoadedAt = Date.now();
   refreshSongs();
   render();
   updateRandomCount();
@@ -1381,12 +1389,16 @@ async function applyAuthSession(session) {
 
   await refreshEditorEmails();
   if (generation !== authUserGeneration) return;
+  // 시작할 때 막 받은 곡 목록(30초 이내)은 다시 받지 않는다.
+  const songDataOptions = { reuseRecentMs: 30 * 1000 };
   if (canEdit()) {
+    // 이 브라우저에 남은 예전 곡 기록을 옮겼다면 방금 받은 목록 대신 새 목록을 받는다.
+    const migratingLegacyData = hasLegacyData();
     await migrateLegacyData();
     if (generation !== authUserGeneration) return;
-    await Promise.all([refreshSharedSongData(), refreshSharedUpEvents(), refreshSongReactions()]);
+    await Promise.all([refreshSharedSongData(migratingLegacyData ? {} : songDataOptions), refreshSharedUpEvents(), refreshSongReactions()]);
   } else {
-    await Promise.all([refreshSharedSongData(), refreshSharedUpEvents(), refreshSongReactions()]);
+    await Promise.all([refreshSharedSongData(songDataOptions), refreshSharedUpEvents(), refreshSongReactions()]);
   }
   if (generation !== authUserGeneration) return;
   updateAuthUi();
@@ -1394,20 +1406,27 @@ async function applyAuthSession(session) {
 }
 
 async function initAuth() {
-  authDb.auth.onAuthStateChange((_event, session) => {
+  authDb.auth.onAuthStateChange((event, session) => {
+    // 첫 로그인 상태는 아래에서 직접 한 번 반영한다. 같은 곡·이벤트·좋아요 정보를 시작할 때 두 번 받지 않는다.
+    if (event === "INITIAL_SESSION") return;
     window.setTimeout(() => applyAuthSession(session), 0);
   });
 
   const currentUrl = new URL(window.location.href);
-  const authError = currentUrl.searchParams.get("error_description") || currentUrl.searchParams.get("error");
-  if (authError) {
+  const authErrorCode = currentUrl.searchParams.get("error") || "";
+  const authErrorDetail = currentUrl.searchParams.get("error_description") || "";
+  if (authErrorCode || authErrorDetail) {
     window.jeongwaNavigation?.finishLogin(false);
     currentUrl.searchParams.delete("error");
     currentUrl.searchParams.delete("error_code");
     currentUrl.searchParams.delete("error_description");
     history.replaceState(history.state, document.title, currentUrl.pathname + currentUrl.search + currentUrl.hash);
     openLoginModal();
-    $("#login-status").textContent = `로그인에 실패했습니다: ${authError}`;
+    // 주소에 붙은 문장을 그대로 보여 주면 누구나 가짜 안내문을 띄우는 링크를 만들 수 있다. 정해진 문구만 보여 준다.
+    if (authErrorDetail) console.warn("로그인 오류 상세:", authErrorDetail.slice(0, 300));
+    $("#login-status").textContent = authErrorCode === "access_denied"
+      ? "로그인이 취소되었거나 허용되지 않았습니다. 다시 시도해주세요."
+      : `로그인에 실패했습니다. 잠시 후 다시 시도해주세요.${/^[a-z_]{1,40}$/.test(authErrorCode) ? ` (${authErrorCode})` : ""}`;
   }
 
   const authCode = currentUrl.searchParams.get("code");
@@ -2745,11 +2764,15 @@ function bindEvents() {
 
   $("#song-search").addEventListener("input", (event) => {
     state.query = event.target.value;
-    render();
-    updateRandomCount();
+    window.clearTimeout(searchRenderTimer);
+    searchRenderTimer = window.setTimeout(() => {
+      render();
+      updateRandomCount();
+    }, SEARCH_RENDER_DELAY_MS);
   });
 
   $("#clear-search").addEventListener("click", () => {
+    window.clearTimeout(searchRenderTimer);
     state.query = "";
     $("#song-search").value = "";
     $("#song-search").focus();

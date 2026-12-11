@@ -12,7 +12,9 @@
   };
   const shortDate = date => `${Number(date.slice(5,7))}월 ${Number(date.slice(8))}일 (${["일","월","화","수","목","금","토"][model.weekday(date)]})`;
   let todayRows = [], nextRows = [], dataDate = "", loadingDate = "";
-  let hasData = false, loading = false, error = "", requestId = 0, timer;
+  let hasData = false, loading = false, error = "", requestId = 0, timer, loadedAt = 0;
+  // 창 포커스·로그인 상태 변화는 자주 일어난다. 방금(30초 이내) 받은 오늘 일정이 있으면 다시 요청하지 않는다.
+  const RECENT_MS = 30000;
 
   function card(record, upcoming) {
     const item = document.createElement("li");
@@ -88,7 +90,7 @@
       if (id !== requestId || !visible()) return;
       if (model.today() !== date) { loading = false; await refresh(); return; }
       const today = normalized(result?.today, date, false), next = normalized(result?.upcoming, date, true);
-      todayRows = today; nextRows = next; dataDate = date; hasData = true; loading = false; error = ""; render();
+      todayRows = today; nextRows = next; dataDate = date; hasData = true; loading = false; error = ""; loadedAt = Date.now(); render();
     } catch (cause) {
       if (id !== requestId || !visible()) return;
       if (model.today() !== date) { loading = false; await refresh(); return; }
@@ -111,8 +113,13 @@
   }
   window.addEventListener("jeongwa:view-change", onVisibility);
   document.addEventListener("visibilitychange", onVisibility);
+  function refreshIfStale() {
+    if (!visible()) return;
+    if (hasData && !error && dataDate === model.today() && Date.now() - loadedAt < RECENT_MS) return;
+    refresh();
+  }
   window.addEventListener("online", () => { if (visible()) refresh(); });
-  window.addEventListener("focus", () => { if (visible()) refresh(); });
-  window.addEventListener("jeongwa:auth-change", () => { if (visible()) refresh(); });
+  window.addEventListener("focus", refreshIfStale);
+  window.addEventListener("jeongwa:auth-change", refreshIfStale);
   render(); onVisibility();
 })();

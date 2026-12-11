@@ -87,14 +87,14 @@ test("game loads its guard before engine setup and reports input errors accessib
   assert.match(html, /id=in_names maxlength=50000 aria-describedby="roulette-input-status"/);
   assert.match(html, /addEventListener\("blur",\(\)=>\{if\(!validRouletteInput\(\)\)return/);
   assert.match(html, /n=Object\.create\(null\)/);
-  assert.match(fs.readFileSync(path.join(root, "index.html"), "utf8"), /data-src="games\.html\?v=security-20261210"/);
-  assert.match(fs.readFileSync(path.join(root, "games.html"), "utf8"), /data-src="marble-roulette\/index\.html\?v=security-20261210"/);
+  assert.match(fs.readFileSync(path.join(root, "index.html"), "utf8"), /data-src="games\.html\?v=20261211-speed"/);
+  assert.match(fs.readFileSync(path.join(root, "games.html"), "utf8"), /data-src="marble-roulette\/index\.html\?v=20261211-speed"/);
 });
 
 test("executable CDN imports require pinned versions, SHA-384 integrity and anonymous CORS", () => {
   const index = fs.readFileSync(path.join(root, "index.html"), "utf8");
   const scripts = [...index.matchAll(/<script\b[^>]*src="(https:\/\/[^"]+)"[^>]*>/g)];
-  assert.equal(scripts.length, 2);
+  assert.equal(scripts.length, 1);
   for (const [tag, url] of scripts) {
     assert.match(url, /@\d+\.\d+\.\d+\//);
     assert.match(tag, /integrity="sha384-[A-Za-z0-9+/]{64}"/);
