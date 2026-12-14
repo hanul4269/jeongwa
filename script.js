@@ -75,6 +75,8 @@ let initialSongbookDataReady = false;
 let coverFillCancelled = false;
 let coverFillRunning = false;
 const myReactionsBySong = new Map();
+// 브라우저 저장이 막혀 있으면 이번 방문의 선택은 메모리에만 있다. 그때는 저장소를 다시 읽어 덮어쓰지 않는다.
+let reactionsStorageWritable = true;
 
 const authDb = window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
   auth: {
@@ -1249,15 +1251,26 @@ function saveLocalReactions() {
   });
   try {
     localStorage.setItem(reactionsStorageKey, JSON.stringify({ liked, favorited }));
+    reactionsStorageWritable = true;
     return true;
   } catch {
+    reactionsStorageWritable = false;
     return false;
   }
+}
+
+// 다른 탭에서 좋아요·즐겨찾기를 바꾸면 이 탭 화면에도 바로 반영한다.
+function onReactionsStorageChange(event) {
+  if (event.key !== reactionsStorageKey && event.key !== null) return;
+  loadLocalReactions();
+  render();
 }
 
 function toggleSongReaction(songId, type) {
   const id = String(songId ?? "");
   if (!id || (type !== "like" && type !== "favorite")) return;
+  // 탭을 여러 개 열어 둔 경우 다른 탭이 저장한 목록을 덮어쓰지 않도록, 누르기 직전에 다시 읽는다.
+  if (reactionsStorageWritable) loadLocalReactions();
   const before = reactionState(id);
   const after = {
     liked: type === "like" ? !before.liked : before.liked,
@@ -1294,6 +1307,7 @@ async function retireViewerSession() {
       .select("song_id, liked, favorited")
       .eq("user_id", userId);
     if (!error && Array.isArray(data) && data.length) {
+      if (reactionsStorageWritable) loadLocalReactions();
       data.forEach((row) => {
         const id = String(row.song_id ?? "");
         if (!id) return;
@@ -3047,6 +3061,7 @@ function bindEvents() {
 }
 
 loadLocalReactions();
+window.addEventListener("storage", onReactionsStorageChange);
 bindEvents();
 populateCategorySelects();
 bindRatingPickers();

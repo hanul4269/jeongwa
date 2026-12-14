@@ -21,7 +21,7 @@ function reactionHarness(stored = null) {
   const context = vm.createContext({
     reactionsStorageKey: "jeongwa-songbook-reactions",
     localStorage: { getItem: key => (storage.has(key) ? storage.get(key) : null), setItem: (key, value) => { storage.set(key, String(value)); } },
-    authUser: null, authUserGeneration: 0, myReactionsBySong: new Map(),
+    authUser: null, authUserGeneration: 0, myReactionsBySong: new Map(), reactionsStorageWritable: true,
     editorEmails: [], upEvents: [], state: { favoritesOnly: false },
     render() { renders += 1; }, openLoginModal() {}, closeLoginModal() {}, showNotice: text => messages.push(text),
   });
@@ -58,6 +58,35 @@ test("broken browser storage starts empty and a blocked save is explained", () =
   h.context.toggleSongReaction("[테스트용]-a", "favorite");
   assert.equal(h.context.reactionState("[테스트용]-a").favorited, true, "the choice still shows for this visit");
   assert.match(h.messages[0], /이 브라우저에 저장하지 못했어요/);
+});
+
+test("a choice saved by another tab survives this tab's next click", () => {
+  const h = reactionHarness();
+  h.context.toggleSongReaction("[테스트용]-a", "favorite");
+  // 먼저 열려 있던 다른 탭이 같은 저장소에 곡 b를 즐겨찾기했다.
+  h.storage.set("jeongwa-songbook-reactions", JSON.stringify({ liked: [], favorited: ["[테스트용]-a", "[테스트용]-b"] }));
+  h.context.toggleSongReaction("[테스트용]-c", "like");
+  assert.deepEqual(storedReactions(h), { liked: ["[테스트용]-c"], favorited: ["[테스트용]-a", "[테스트용]-b"] });
+});
+
+test("when saving is blocked, earlier choices of this visit are not wiped by the next click", () => {
+  const h = reactionHarness();
+  h.context.localStorage.setItem = () => { throw new Error("[테스트용] 저장 불가"); };
+  h.context.toggleSongReaction("[테스트용]-a", "favorite");
+  h.context.toggleSongReaction("[테스트용]-b", "like");
+  assert.equal(h.context.reactionState("[테스트용]-a").favorited, true);
+  assert.equal(h.context.reactionState("[테스트용]-b").liked, true);
+});
+
+test("another tab's change shows here without reloading, other keys are ignored", () => {
+  const h = reactionHarness();
+  vm.runInContext(section("onReactionsStorageChange"), h.context);
+  h.storage.set("jeongwa-songbook-reactions", JSON.stringify({ liked: ["[테스트용]-a"], favorited: [] }));
+  h.context.onReactionsStorageChange({ key: "jeongwa-songbook-reactions" });
+  assert.equal(h.context.reactionState("[테스트용]-a").liked, true);
+  assert.equal(h.renders(), 1);
+  h.context.onReactionsStorageChange({ key: "[테스트용]-다른-키" });
+  assert.equal(h.renders(), 1);
 });
 
 test("unknown reaction types and empty song ids change nothing", () => {
