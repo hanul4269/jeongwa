@@ -1,0 +1,20 @@
+# GitHub Pages(Jekyll) 빌드 설정
+# 사이트 동작에 필요 없는 내부 파일(DB 설치·권한 SQL, 작업 안내 문서, 스크립트)을
+# jeongwa.com 주소로 공개하지 않도록 배포 대상에서 제외합니다.
+# 저장소(GitHub) 자체에는 그대로 남습니다.
+# 사이트가 쓰지 않는 새 내부 파일을 추가하면 여기에도 넣습니다.
+exclude:
+  - "*.sql"
+  - "*.py"
+  - "*.sh"
+  - AGENTS.md
+  - scripts/
+  - tools/
+  - supabase/
+  - output/
+  - tmp/
+  # 아래는 Jekyll 기본 제외 목록(exclude를 직접 적으면 기본값이 대체되므로 다시 적는다)
+  - Gemfile
+  - Gemfile.lock
+  - node_modules/
+  - vendor/
